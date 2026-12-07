@@ -28,13 +28,15 @@ class RegisterController extends Controller
                 ->orWhere('google_id',$request->google_id);
         })->first();
         if (!$user) {
-            $user = User::create([
+            $continuation = app(\App\Services\PendingNafathRegistration::class)->create([
                 'name' => $request->name,
                 'email' => $request->email,
                 'user_name' => $username,
                 'google_id' => $request->google_id,
             ]);
+            return $this->success_response('Continue to Nafath identity verification.', $continuation);
         }
+        abort_if($user->nafath_registration_pending, 403, 'Nafath identity verification is required.');
         $token = $user->createToken('MyApp')->accessToken;
         $user['token'] = $token;
         return $this->success_response(TranslationHelper::translate(' Account Registered Successfully '), new UserResource($user));

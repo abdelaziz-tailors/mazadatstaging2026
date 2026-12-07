@@ -24,10 +24,13 @@ class Handler extends ExceptionHandler
      * @var array<int, string>
      */
     protected $dontFlash = [
+        'token', 'national_id', 'nationalId',
         'current_password',
         'password',
         'password_confirmation',
         'challenge_id',
+        'registration_token',
+        'verification_token',
         'otp',
     ];
 

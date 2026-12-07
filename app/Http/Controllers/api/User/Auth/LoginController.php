@@ -25,7 +25,8 @@ class LoginController extends Controller
             ? \App\Helpers\MobileNumber::matching(User::where('user_type', $request->user_type), (string) $identifier)->limit(2)->get()
             : User::where('user_type', $request->user_type)->whereRaw('LOWER(TRIM(email)) = ?', [mb_strtolower(trim($identifier), 'UTF-8')])->limit(2)->get();
 
-        if ($matches->count() === 1 && Auth::attempt(['id' => $matches->first()->id, 'password' => $request->password])) {
+        if ($matches->count() === 1 && ! $matches->first()->nafath_registration_pending
+            && Auth::attempt(['id' => $matches->first()->id, 'password' => $request->password])) {
 
                 if (! Auth::user()->is_active || ! Auth::user()->is_verified || Auth::user()->user_type !== $request->user_type) {
                     Auth::logout();

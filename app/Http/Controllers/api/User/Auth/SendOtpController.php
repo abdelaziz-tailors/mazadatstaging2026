@@ -22,7 +22,7 @@ class SendOtpController extends Controller
     {
         return DB::transaction(function () use ($request) {
             $user = is_string($request->phone) ? MobileNumber::find(User::class, $request->phone, true, $request->input('user_type')) : null;
-            if (! $user || $user->is_verified) {
+            if (! $user || $user->nafath_registration_pending || $user->is_verified) {
                 return $this->failed_response(TranslationHelper::translate('wrong_phone_number'));
             }
             $policy = app(OtpService::class);
@@ -49,7 +49,7 @@ class SendOtpController extends Controller
         return DB::transaction(function () use ($request) {
             $user = is_string($request->phone) ? MobileNumber::find(User::class, $request->phone, true, $request->input('user_type')) : null;
             $policy = app(OtpService::class);
-            if (! $user || $user->is_verified || ! $policy->matches($user->phone, $user->otp, $request->otp)) {
+            if (! $user || $user->nafath_registration_pending || $user->is_verified || ! $policy->matches($user->phone, $user->otp, $request->otp)) {
                 return response()->json(['success' => false, 'code' => 422,
                     'message' => TranslationHelper::translate('wrong_phone_number')], 422);
             }
