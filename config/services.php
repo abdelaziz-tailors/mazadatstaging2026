@@ -33,8 +33,21 @@ return [
     'nafath' => [
         'APP_ID' => env('NAFATH_APP_ID'),
         'APP_KEY' => env('NAFATH_APP_KEY'),
-        'SERVER_URL' => env('NAFATH_SERVER_URL', 'https://nafath.api.elm.sa/stg'),
-        'CALLBACK_URL' => env('NAFATH_CALLBACK_URL'),
+        'SERVER_URL' => env('NAFATH_SERVER_URL', 'https://rabet-nafath.api.elm.sa/nafath-sandbox'),
+        'issuer' => env('NAFATH_EXPECTED_ISSUER'),
+        'audience' => env('NAFATH_EXPECTED_AUDIENCE'),
+        'server_public_ip' => env('NAFATH_SERVER_PUBLIC_IP'),
+        'jwk_cache_seconds' => env('NAFATH_JWK_CACHE_SECONDS', 3600),
+        'clock_skew_seconds' => env('NAFATH_CLOCK_SKEW_SECONDS', 30),
+        'transaction_seconds' => env('NAFATH_TRANSACTION_SECONDS'),
+        'http_timeout' => env('NAFATH_HTTP_TIMEOUT', 10),
+        'callback_per_minute' => env('NAFATH_CALLBACK_PER_MINUTE', 600),
+        'identity_claims' => ['1' => 'nin', '2' => 'iqamaNumber'],
+        // Enable only after approving provider registration values and deployment prerequisites.
+        'registration_enabled' => env('NAFATH_REGISTRATION_ENABLED', false),
+        'service' => env('NAFATH_REGISTRATION_SERVICE'),
+        'national_id_pattern' => env('NAFATH_NATIONAL_ID_PATTERN'),
+        'credential_headers' => array_values(array_filter(explode(',', env('NAFATH_CREDENTIAL_HEADERS', '')))),
     ],
 
     'sms' => [

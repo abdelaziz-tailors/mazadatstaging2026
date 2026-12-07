@@ -53,11 +53,16 @@ Route::group(['namespace' => 'App\Http\Controllers\api', 'middleware' => ['APISe
 
 });
 // Nafath
-Route::prefix('nafath')->group(function () {
+Route::prefix('nafath')->middleware('throttle:10,1')->group(function () {
     Route::post('request', [NafathController::class, 'sendRequest']);
     Route::post('request/status', [NafathController::class, 'getStatus']);
 
-    // Nafath callback
-    Route::post('callback', [NafathController::class, 'callback']);
+});
+// ELM shares source addresses across users: keep callback capacity separate from user polling.
+Route::post('nafath/callback', [NafathController::class, 'callback'])
+    ->middleware('throttle:'.max(1, (int) config('services.nafath.callback_per_minute', 600)).',1');
 
+Route::prefix('v1/nafath/registration')->middleware('throttle:10,1')->group(function () {
+    Route::post('initiate', [NafathController::class, 'sendRequest']);
+    Route::post('status', [NafathController::class, 'getStatus']);
 });

@@ -22,7 +22,7 @@ class ResetPasswordController extends Controller
             $otpService = app(\App\Services\OtpService::class);
             $user = $this->passwordResetUser($request->phone, $request->input('user_type'));
 
-            if (! $user || ! $user->is_verified || ! $user->password_otp
+            if (! $user || $user->nafath_registration_pending || ! $user->is_verified || ! $user->password_otp
                 || ! $otpService->matches($user->phone, $user->password_otp, $request->otp)) {
                 return $this->failed_response(TranslationHelper::translate('wrong_otp'));
             }

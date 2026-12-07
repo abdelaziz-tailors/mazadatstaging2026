@@ -24,7 +24,7 @@ class ForgetPasswordController extends Controller
                 return $this->failed_response(TranslationHelper::translate('wrong_phone_number'));
             }
 
-            if (! $user->is_verified) {
+            if ($user->nafath_registration_pending || ! $user->is_verified) {
                 return $this->failed_response(TranslationHelper::translate('verify_account_before_reset_password'));
             }
 

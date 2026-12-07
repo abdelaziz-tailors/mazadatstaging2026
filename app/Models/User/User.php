@@ -33,7 +33,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class User extends Authenticatable
 {
-    use HasApiTokens;
+    use HasApiTokens { createToken as private issuePassportToken; }
     use HasFactory;
     use Notifiable;
     use SoftDeletes;
@@ -58,6 +58,9 @@ class User extends Authenticatable
      * @var array<int, string>
      */
     protected $hidden = [
+        'registration_reference',
+        'registration_capability_hash',
+        'registration_expires_at',
         'credential_group_id',
         'shared_email_key',
         'password',
@@ -68,8 +71,23 @@ class User extends Authenticatable
     ];
 
     protected $casts = [
+        'nafath_registration_pending' => 'boolean',
+        'registration_expires_at' => 'datetime',
         'expire_at' => 'datetime',
     ];
+    public function createToken($name, array $scopes = [])
+    {
+        // Central defense for every application token issuer, including social/reset flows.
+        abort_if($this->nafath_registration_pending, 403, 'Nafath identity verification is required.');
+        return $this->issuePassportToken($name, $scopes);
+    }
+
+    public function validateForPassportPasswordGrant($password)
+    {
+        // OAuth password grants bypass createToken and must enforce the same boundary.
+        return ! $this->nafath_registration_pending
+            && \Illuminate\Support\Facades\Hash::check($password, $this->getAuthPassword());
+    }
     public function save(array $options = [])
     {
         if (! $this->exists || ! $this->isDirty(['phone', 'email', 'password'])) {
