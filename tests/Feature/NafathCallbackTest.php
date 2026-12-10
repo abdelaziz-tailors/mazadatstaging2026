@@ -156,6 +156,43 @@ class NafathCallbackTest extends \Tests\TestCase
         $this->assertFalse((bool)Verification::first()->user->is_active);
     }
 
+    public function test_signed_expiration_releases_reservation_without_activating_account(): void
+    {
+        $attempt = $this->start();
+        $this->postJson('/api/nafath/callback', $this->payload($this->token(['status' => 'EXPIRED'])))
+            ->assertOk()
+            ->assertExactJson(['success' => true]);
+
+        $this->postJson('/api/v1/nafath/registration/status', [
+            'verification_id' => $attempt['verification_id'],
+            'verification_token' => $attempt['verification_token'],
+        ])->assertOk()->assertExactJson([
+            'success' => true,
+            'data' => ['status' => 'EXPIRED', 'identity_verified' => false],
+        ]);
+
+        $record = Verification::firstOrFail();
+        $this->assertNull($record->active_identity_hash);
+        $this->assertNull($record->consumed_at);
+        $this->assertNotNull($record->callback_verified_at);
+        $this->assertTrue($record->user->nafath_registration_pending);
+        $this->assertFalse((bool) $record->user->is_active);
+    }
+
+    public function test_callback_schema_rejects_invalid_fields_before_fetching_keys(): void
+    {
+        $this->provider([], $history);
+
+        $this->postJson('/api/nafath/callback', [
+            'token' => ['unexpected' => 'array'],
+            'transId' => str_repeat('x', 256),
+            'requestId' => 'not-a-uuid',
+        ])->assertStatus(422)->assertJsonValidationErrors(['token', 'transId', 'requestId']);
+
+        $this->assertSame([], $history);
+        $this->assertSame(0, Verification::count());
+    }
+
     public function test_expired_local_transaction_cannot_activate(): void
     {
         $this->start(); Verification::first()->update(['expires_at'=>now()->subSecond()]);
