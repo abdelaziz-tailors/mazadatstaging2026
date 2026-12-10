@@ -23,6 +23,7 @@ class Kernel extends ConsoleKernel
 
     protected function schedule(Schedule $schedule)
     {
+        $schedule->command('auctions:sync-withdrawn-bids')->everyMinute()->withoutOverlapping();
 
         // $schedule->command('inspire')->hourly();
         $schedule->command('livevideo:check')->everyMinute();
@@ -31,6 +32,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('recordings:reconcile')->everyMinute()->withoutOverlapping();
         $schedule->command('notifications:upcoming-auction-reminders')->everyFiveMinutes();
         $schedule->command('notifications:subscription-expiry-reminders')->hourly();
+        $schedule->command('notifications:retry-pushes')->everyMinute()->withoutOverlapping();
     }
 
     /**

@@ -6,6 +6,7 @@ use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Contracts\Validation\Validator;
 use App\Helpers\TranslationHelper;
+use App\Helpers\MobileNumber;
 
 class RegisterRequest extends FormRequest
 {
@@ -24,19 +25,41 @@ class RegisterRequest extends FormRequest
      *
      * @return array
      */
+    protected function prepareForValidation()
+    {
+        MobileNumber::prepare($this);
+    }
+
+    public function roleAccessUser()
+    {
+        if (! is_string($this->phone) || ! is_string($this->password)
+            || ! in_array($this->input('user_type'), ['buyer', 'seller'], true)) {
+            return null;
+        }
+        $matches = MobileNumber::matching(\App\Models\User\User::query(), $this->phone)->limit(2)->get();
+        $user = $matches->count() === 1 ? $matches->first() : null;
+        if (! $user || ! in_array($user->user_type, ['buyer', 'seller'], true)
+            || ! $user->is_active || ! $user->is_verified
+            || ! \Illuminate\Support\Facades\Hash::check($this->password, $user->password)) {
+            return null;
+        }
+        return $user;
+    }
+
     public function rules()
     {
+        $ignore = null;
         return [
             'name' => 'required|min:3',
 //            'name' => 'required|regex:/^[\pL\s]+$/u|min:3',
-            'phone' => 'nullable|numeric|unique:users,phone,NULL,id,deleted_at,NULL',
-            'user_name' => 'required|string|unique:users,user_name,NULL,id,deleted_at,NULL',
+            'phone' => MobileNumber::rules(null, 'users', is_string($this->input('user_type')) ? ($this->input('user_type') ?: 'buyer') : 'buyer'),
+            'user_name' => 'required|string|unique:users,user_name,'.($ignore ?? 'NULL').',id,deleted_at,NULL',
 //            'user_name' => 'required|min:3',
 
-            'national_id' => 'nullable|string|max:32|unique:users,national_id,NULL,id,deleted_at,NULL',
-            'email' => 'required|email|unique:users,email,NULL,id,deleted_at,NULL',
+            'national_id' => 'nullable|string|max:32|unique:users,national_id,'.($ignore ?? 'NULL').',id,deleted_at,NULL',
+            'email' => ['nullable', 'email', 'max:255'],
             // 'account_type' => 'required',
-            'user_type' => 'nullable|in:buyer,vendor,buyer_vendor,seller',
+            'user_type' => 'nullable|string|in:buyer,vendor,buyer_vendor,seller',
             'commercial_register' => 'exclude_unless:user_type,vendor|required|file|mimes:jpeg,jpg,png,pdf|max:10240',
             'password' => 'required|min:6|confirmed',
             'city' => 'nullable|exists:cities,id',
@@ -60,7 +83,7 @@ class RegisterRequest extends FormRequest
             'email.email' => TranslationHelper::translate('please_enter_valid_email'),
             'email.unique' => TranslationHelper::translate('email_address_exists'),
             'phone.required' => TranslationHelper::translate('please_enter_phone'),
-            'phone.numeric' => TranslationHelper::translate('phone must be a number'),
+            'phone.regex' => TranslationHelper::translate('please_enter_valid_phone_with_country_code'),
             'phone.unique' => TranslationHelper::translate('phone_number_exists'),
             'phone.max' => TranslationHelper::translate('phone should have at least 11 number'),
             'phone.min' => TranslationHelper::translate('phone should have at least 11 number'),
@@ -85,6 +108,7 @@ class RegisterRequest extends FormRequest
             'code' => 422,
             'success' => false,
             'message' => $validator->errors()->first(),
+            'errors' => $validator->errors()->toArray(),
         ], 422));
     }
 }

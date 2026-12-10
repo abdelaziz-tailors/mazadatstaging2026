@@ -9,9 +9,11 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class SellerSubmission extends Model
 {
+    use \App\Models\Concerns\NotifiesLifecycleTransitions;
     use HasFactory, SoftDeletes;
 
     protected $guarded = ['id'];
+    protected $casts = ['review_history' => 'array'];
 
     public function user()
     {

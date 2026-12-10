@@ -41,11 +41,65 @@ use Illuminate\Http\JsonResponse;
 use App\Traits\ResponseTrait;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class LiveVideoController extends Controller
 {
     use ResponseTrait;
+
+    public function addView($id): JsonResponse
+    {
+        return $this->setViewerPresence($id, false);
+    }
+
+    public function leaveView($id): JsonResponse
+    {
+        return $this->setViewerPresence($id, true);
+    }
+
+    private function setViewerPresence($id, bool $leave): JsonResponse
+    {
+        if (!auth('api')->user()) {
+            return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
+        }
+
+        $found = DB::transaction(function () use ($id, $leave) {
+            // Serialize presence changes for this auction, including publication.
+            $video = LiveVideo::whereKey($id)->lockForUpdate()->first();
+            if (!$video) {
+                return false;
+            }
+
+            $userId = auth('api')->user()->id;
+            if ($leave) {
+                LiveVideoUser::where('live_video_id', $id)->where('user_id', $userId)
+                    ->update(['leave' => 1]);
+            } else {
+                LiveVideoUser::updateOrCreate(
+                    ['live_video_id' => $id, 'user_id' => $userId],
+                    ['leave' => 0]
+                );
+                VideoView::updateOrCreate(['video_id' => $id, 'user_id' => $userId]);
+            }
+
+            $count = $video->in_live_video_user()->distinct()->count('user_id');
+            try {
+                app(FirebaseController::class)->LiveCount($id, $count);
+            } catch (\Exception $e) {
+                // Retrying either endpoint republishes the current count.
+                Log::warning('Live viewer count publication failed', ['live_video_id' => $id]);
+            }
+
+            return true;
+        });
+
+        if (!$found) {
+            return $this->failed_response(TranslationHelper::translate('Live Video Not Found'));
+        }
+
+        return $this->success_response(TranslationHelper::translate(' Added Successfully '), '');
+    }
 
     public function add(AddVideoRequest $request): JsonResponse
     {
@@ -64,7 +118,7 @@ class LiveVideoController extends Controller
             }
         }
 
-        if (is_null(auth('api')->user()->admin) || (auth('api')->user()->admin->partner == 'partner' ? true : false) ) {
+        if (is_null(auth('api')->user()->admin) || (auth('api')->user()->admin->partner == 'partner' ? true : false)) {
             return $this->failed_response('هذه الخاصية غير متاحة لك لانك ليست شريك', '422');
         } else {
 
@@ -79,13 +133,6 @@ class LiveVideoController extends Controller
                 );
             }
 
-            if ($activeSubscription->remaining_auctions <= 0) {
-                return $this->failed_response(
-                    TranslationHelper::translate('You have no remaining auctions. Please renew your subscription.'),
-                    '422'
-                );
-            }
-
             $admin_id = auth('api')->user()->admin->id ?? null;
 
             $videoType = $request->video_type ?? 'live';
@@ -94,13 +141,19 @@ class LiveVideoController extends Controller
             $agoraToken = null;
             $agoraAppId = null;
             if ($videoType !== 'photo') {
-                $agoraService = new AgoraService();
+                $agoraService = app(AgoraService::class);
                 $channelName = $agoraService->generateChannelName(time());
                 $agoraToken = $agoraService->generateToken($channelName);
                 $agoraAppId = $agoraService->getAppId();
             }
 
-            $data = LiveVideo::create([
+            $utcSchedule = \App\Support\AuctionScheduleUtc::fromFields(
+                $request->only(['date_start_at', 'time_start_at', 'date_end_at', 'time_end_at']),
+                $request->input('timezone') ?: (
+                    $videoType === 'live' ? \App\Support\AuctionScheduleUtc::mobileTimezone(null) : null
+                )
+            );
+            $data = app(\App\Services\SubscriptionService::class)->createAuction([
                 'user_id' => auth('api')->user()->id,
                 'admin_id' => $admin_id,
                 'partner_id' => auth('api')->user()->admin->id ?? null,
@@ -110,6 +163,9 @@ class LiveVideoController extends Controller
                 'date_end_at' => $request->date_end_at,
                 'time_start_at' => $request->time_start_at,
                 'time_end_at' => $request->time_end_at,
+                'schedule_start_utc' => $utcSchedule['schedule_start_utc'],
+                'schedule_end_utc' => $utcSchedule['schedule_end_utc'],
+                'schedule_timezone' => $utcSchedule['schedule_timezone'],
                 'status' => 'pending',
                 'image' => json_encode($file),
                 'information_ar' => $request->information_ar,
@@ -130,57 +186,53 @@ class LiveVideoController extends Controller
 
 
             ]);
-
-            // Decrement remaining auctions from subscription
-            $activeSubscription->decrementAuctions();
-
-            }
-            try {
-                $firebase = new FirebaseController();
-                $firebase->create($data);
-            } catch (\Exception $t) {
-            }
-
-
-            $tokens_en = User::whereNotNull('fcm_token')->where('app_lang', 'en')->pluck('fcm_token')->toArray();
-            $tokens_ar = User::whereNotNull('fcm_token')->where('app_lang', 'ar')->pluck('fcm_token')->toArray();
-
-            $notification_record = [
-                'title_en' => 'New Auction: ' . $data->title,
-                'title_ar' => 'مزاد جديد: ' . $data->title_ar,
-                'body_en'  => 'Auction "' . $data->title . '" will be held on ' . $data->date_start_at . ' at ' . $data->time_start_at,
-                'body_ar'  => 'سيقام المزاد "' . $data->title . '" في ' . $data->date_start_at . ' في ' . $data->time_start_at,
-            ];
-
-            // Send FCM notifications directly
-            try {
-                $fcmService = new FCMService();
-
-                if (!empty($tokens_en)) {
-                    $result_en = $fcmService->sendToMultipleDevices(
-                        $tokens_en,
-                        $notification_record['title_en'],
-                        $notification_record['body_en']
-                    );
-                    Log::info('Auction Add - EN notification result', $result_en);
-                }
-
-                if (!empty($tokens_ar)) {
-                    $result_ar = $fcmService->sendToMultipleDevices(
-                        $tokens_ar,
-                        $notification_record['title_ar'],
-                        $notification_record['body_ar']
-                    );
-                    Log::info('Auction Add - AR notification result', $result_ar);
-                }
-            } catch (\Exception $e) {
-                Log::error('Auction Add - FCM error: ' . $e->getMessage());
-            }
-
-
-            $data = new MyLiveVideoResource($data);
-            return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
         }
+        try {
+            $firebase = app(FirebaseController::class);
+            $firebase->create($data);
+        } catch (\Exception $t) {
+        }
+
+
+        $tokens_en = User::whereNotNull('fcm_token')->where('app_lang', 'en')->pluck('fcm_token')->toArray();
+        $tokens_ar = User::whereNotNull('fcm_token')->where('app_lang', 'ar')->pluck('fcm_token')->toArray();
+
+        $notification_record = [
+            'title_en' => 'New Auction: ' . $data->title,
+            'title_ar' => 'مزاد جديد: ' . $data->title_ar,
+            'body_en' => 'Auction "' . $data->title . '" will be held on ' . $data->date_start_at . ' at ' . $data->time_start_at,
+            'body_ar' => 'سيقام المزاد "' . $data->title . '" في ' . $data->date_start_at . ' في ' . $data->time_start_at,
+        ];
+
+        // Send FCM notifications directly
+        try {
+            $fcmService = app(FCMService::class);
+
+            if (!empty($tokens_en)) {
+                $result_en = $fcmService->sendToMultipleDevices(
+                    $tokens_en,
+                    $notification_record['title_en'],
+                    $notification_record['body_en']
+                );
+                Log::info('Auction Add - EN notification result', $result_en);
+            }
+
+            if (!empty($tokens_ar)) {
+                $result_ar = $fcmService->sendToMultipleDevices(
+                    $tokens_ar,
+                    $notification_record['title_ar'],
+                    $notification_record['body_ar']
+                );
+                Log::info('Auction Add - AR notification result', $result_ar);
+            }
+        } catch (\Exception $e) {
+            Log::error('Auction Add - FCM error: ' . $e->getMessage());
+        }
+
+
+        $data = new MyLiveVideoResource($data);
+        return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
+    }
 
     public function update(UpdateVideoRequest $request, $id): JsonResponse
     {
@@ -201,6 +253,21 @@ class LiveVideoController extends Controller
 
         $requestData['admin_id'] = auth('api')->user()->admin->id;
         $requestData['user_id'] = auth('api')->user()->id;
+        // Only recompute when a schedule field changes; preserve partial-update semantics.
+        if ($request->hasAny(['date_start_at', 'time_start_at', 'date_end_at', 'time_end_at', 'timezone'])) {
+            $combined = [
+                'date_start_at' => $request->input('date_start_at', $live_video->date_start_at),
+                'time_start_at' => $request->input('time_start_at', $live_video->time_start_at),
+                'date_end_at' => $request->input('date_end_at', $live_video->date_end_at),
+                'time_end_at' => $request->input('time_end_at', $live_video->time_end_at),
+            ];
+            $requestData = array_merge($requestData, \App\Support\AuctionScheduleUtc::fromFields(
+                $combined, ($live_video->type ?? 'live') === 'live'
+                    ? \App\Support\AuctionScheduleUtc::mobileTimezone($request->input('timezone'), $live_video->schedule_timezone)
+                    : ($request->input('timezone') ?: $live_video->schedule_timezone)
+            ));
+        }
+        unset($requestData['timezone']);
         $live_video->update($requestData);
 
         // $live_video->update([
@@ -281,11 +348,96 @@ class LiveVideoController extends Controller
     {
 
         if (!auth('api')->user()) {
-            return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
+            return $this->failed_response('يجب تسجيل الدخول أولاً');
         }
-        $data = LiveVideo::findOrFail($id);
-        abort_unless((int) $data->user_id === (int) auth('api')->id(), 403);
+        // VIEWER_START_COMPAT_20261102
+        // Legacy clients may call start when joining an already live auction.
+        // Non-owners receive viewer data only; they cannot change its status.
+        $viewerAuction = LiveVideo::with('currentVideoItems')->find($id);
+
+        // LIVE_VIEWER_SCHEDULE_JOIN_20261103
+        // Joining is not the same as starting the broadcast or auction.
+        if (!$viewerAuction) {
+            return $this->failed_response('المزاد غير موجود');
+        }
+
+        $isViewer = (int) $viewerAuction->user_id !== (int) auth('api')->id();
+
+        if ($isViewer && $viewerAuction->status === 'pending') {
+            if ($viewerAuction->type !== 'live') {
+                return $this->failed_response('لم يبدأ المزاد بعد');
+            }
+
+            $startValue = $viewerAuction->schedule_start_utc;
+            $endValue = $viewerAuction->schedule_end_utc;
+
+            // Legacy fallback only when the original timezone is known.
+            if ((!$startValue || !$endValue)
+                && $viewerAuction->schedule_timezone
+                && $viewerAuction->date_start_at
+                && $viewerAuction->time_start_at
+                && $viewerAuction->date_end_at
+                && $viewerAuction->time_end_at) {
+                $zone = $viewerAuction->schedule_timezone;
+                $startValue = \Carbon\CarbonImmutable::parse(
+                    $viewerAuction->date_start_at . ' ' . $viewerAuction->time_start_at,
+                    $zone
+                )->utc()->toDateTimeString();
+                $endValue = \Carbon\CarbonImmutable::parse(
+                    $viewerAuction->date_end_at . ' ' . $viewerAuction->time_end_at,
+                    $zone
+                )->utc()->toDateTimeString();
+            }
+
+            if (!$startValue || !$endValue) {
+                // Viewer can enter Live waiting screen without starting bidding.
+                return $this->success_response(
+                    'يمكنك دخول المزاد، في انتظار بدء البث',
+                    new SingleLiveVideoResource($viewerAuction)
+                );
+            }
+
+            $startUtc = \Carbon\CarbonImmutable::parse($startValue, 'UTC');
+            $endUtc = \Carbon\CarbonImmutable::parse($endValue, 'UTC');
+            $nowUtc = now('UTC');
+
+            if ($nowUtc->lt($startUtc)) {
+                return $this->failed_response('لم يبدأ موعد المزاد بعد');
+            }
+
+            if ($nowUtc->gte($endUtc)) {
+                return $this->failed_response('انتهى موعد المزاد');
+            }
+
+            // Read-only access: no status update, no bidding permission.
+            return $this->success_response(
+                'يمكنك دخول المزاد الآن',
+                new SingleLiveVideoResource($viewerAuction)
+            );
+        }
+
+        if ($isViewer && $viewerAuction->status === 'end') {
+            return $this->failed_response('انتهى المزاد');
+        }
+
+
+
+        if ($viewerAuction
+            && (int) $viewerAuction->user_id !== (int) auth('api')->id()
+            && $viewerAuction->status === 'start') {
+            return $this->success_response(
+                'تم فتح المزاد بنجاح',
+                new SingleLiveVideoResource($viewerAuction)
+            );
+        }
+
+        $data = LiveVideo::with('currentVideoItems')->where('user_id', auth('api')->id())->find($id);
+        if (! $data) {
+            return $this->failed_response('المزاد غير موجود');
+        }
+
         abort_if($data->isEnded(), 409);
+
         $data->update([
             'status' => 'start',
         ]);
@@ -297,54 +449,29 @@ class LiveVideoController extends Controller
         }
 
 
-        $tokens_en = User::whereNotNull('fcm_token')->where('app_lang', 'en')->pluck('fcm_token')->toArray();
-        $tokens_ar = User::whereNotNull('fcm_token')->where('app_lang', 'ar')->pluck('fcm_token')->toArray();
-        $notification_record = [
-            'title_en' => 'Auction Started: ' . $data->title,
-            'title_ar' => 'بدأ المزاد: ' . $data->title_ar,
-            'body_en'  => 'Auction "' . $data->title . '" has started on ' . $data->date_start_at . ' at ' . $data->time_start_at,
-            'body_ar'  => 'بدأ المزاد "' . $data->title . '" بتاريخ ' . $data->date_start_at . ' في ' . $data->time_start_at,
-        ];
-
-        // Send FCM notifications directly
-        try {
-            $fcmService = new FCMService();
-
-            if (!empty($tokens_en)) {
-                $result_en = $fcmService->sendToMultipleDevices(
-                    $tokens_en,
-                    $notification_record['title_en'],
-                    $notification_record['body_en']
-                );
-                Log::info('Auction Start - EN notification result', $result_en);
-            }
-
-            if (!empty($tokens_ar)) {
-                $result_ar = $fcmService->sendToMultipleDevices(
-                    $tokens_ar,
-                    $notification_record['title_ar'],
-                    $notification_record['body_ar']
-                );
-                Log::info('Auction Start - AR notification result', $result_ar);
-            }
-        } catch (\Exception $e) {
-            Log::error('Auction Start - FCM error: ' . $e->getMessage());
-        }
-
-
-
         $data = new MyLiveVideoResource($data);
-        return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
+        return $this->success_response('تم فتح المزاد بنجاح', $data);
     }
     public function end($id): JsonResponse
     {
         if (!auth('api')->user()) {
             return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
         }
-        $data = LiveVideo::findOrFail($id);
-        abort_unless((int) $data->user_id === (int) auth('api')->id(), 403);
+
+        $data = LiveVideo::with('currentVideoItems')
+            ->where('user_id', auth('api')->id())
+            ->find($id);
+
+        if (! $data) {
+            return $this->failed_response(TranslationHelper::translate('Live Video Not Found'));
+        }
+
+        // Ending an already-ended auction must be idempotent.
         if ($data->isEnded()) {
-            return $this->success_response(TranslationHelper::translate(' Added Successfully '), new MyLiveVideoResource($data));
+            return $this->success_response(
+                TranslationHelper::translate(' Added Successfully '),
+                new MyLiveVideoResource($data)
+            );
         }
 
         $hight_pirce = VideoComment::where('video_id', $id)->orderByDesc('comment')->first();
@@ -361,54 +488,16 @@ class LiveVideoController extends Controller
         } catch (\Exception $t) {
         }
 
-
-        $tokens_en = User::whereNotNull('fcm_token')->where('app_lang', 'en')->pluck('fcm_token')->toArray();
-        $tokens_ar = User::whereNotNull('fcm_token')->where('app_lang', 'ar')->pluck('fcm_token')->toArray();
-        $notification_record = [
-            'title_en' => 'Auction Ended: ' . $data->title,
-            'title_ar' => 'انتهى المزاد: ' . $data->title_ar,
-            'body_en'  => 'Auction "' . $data->title . '" has ended on ' . $data->date_end_at . ' at ' . $data->time_end_at,
-            'body_ar'  => 'انتهى المزاد "' . $data->title . '" بتاريخ ' . $data->date_end_at . ' في ' . $data->time_end_at,
-        ];
-
-        // Send FCM notifications directly
-        try {
-            $fcmService = new FCMService();
-
-            if (!empty($tokens_en)) {
-                $result_en = $fcmService->sendToMultipleDevices(
-                    $tokens_en,
-                    $notification_record['title_en'],
-                    $notification_record['body_en']
-                );
-                Log::info('Auction End - EN notification result', $result_en);
-            }
-
-            if (!empty($tokens_ar)) {
-                $result_ar = $fcmService->sendToMultipleDevices(
-                    $tokens_ar,
-                    $notification_record['title_ar'],
-                    $notification_record['body_ar']
-                );
-                Log::info('Auction End - AR notification result', $result_ar);
-            }
-        } catch (\Exception $e) {
-            Log::error('Auction End - FCM error: ' . $e->getMessage());
-        }
-
-
-
         $data = new MyLiveVideoResource($data);
         return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
     }
-
     public function myVideoViewList($id): JsonResponse
     {
         if (!auth('api')->user()) {
             return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
         }
         $data = VideoView::where('video_id', $id)->get();
-        $data =  UserViewVideoResource::collection($data);
+        $data = UserViewVideoResource::collection($data);
         return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
     }
 
@@ -439,7 +528,20 @@ class LiveVideoController extends Controller
             }
         }
 
+        $request->validate(['source_auction_id' => 'nullable|integer|exists:live_videos,id']);
+        $source = null;
+        if ($request->filled('source_auction_id')) {
+            $source = LiveVideo::where('user_id', auth('api')->id())->find($request->source_auction_id);
+            if (! $source) {
+                return $this->failed_response(TranslationHelper::translate('Video Not found'), 404);
+            }
+        }
+
         $data = LiveVideo::query()
+            ->with('currentVideoItems')
+            ->when($source, function ($query) use ($source) {
+                $query->where('type', $source->type)->where('id', '!=', $source->id);
+            })
             ->where('user_id', auth('api')->user()->id)
             ->when($request->status === 'inprogress', function ($query) {
                 $query->where('status', 'start');
@@ -464,7 +566,7 @@ class LiveVideoController extends Controller
             return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
         }
 
-        $data = LiveVideo::find($id);
+        $data = LiveVideo::with('currentVideoItems')->find($id);
 
         if (!$data) {
             return $this->failed_response(TranslationHelper::translate('Live Video Not Found'));
@@ -484,11 +586,29 @@ class LiveVideoController extends Controller
         if (!$video) {
             return $this->failed_response(TranslationHelper::translate('Video not found'));
         }
-        // if ($video->status != null) {
-        //     return $this->failed_response(TranslationHelper::translate('Live Video Cant Be Modified'));
-        // }
+        $deleted = DB::transaction(function () use ($video) {
+            $video = LiveVideo::whereKey($video->id)->lockForUpdate()->first();
+            if (!$video) {
+                return false;
+            }
 
-        $video->delete();
+            // Hard deletion cascades to orders. Keep the auction and its
+            // sale history, including soft-deleted orders and legacy awards.
+            if (
+                $video->orders()->withTrashed()->exists()
+                || $video->video_items()->where(function ($query) {
+                    $query->whereNotNull('user_finished_id')->orWhereNotNull('finished_price');
+                })->exists()
+            ) {
+                return false;
+            }
+
+            return $video->delete();
+        });
+
+        if (!$deleted) {
+            return $this->failed_response(TranslationHelper::translate('auction_has_sales_cannot_delete'), 422);
+        }
         try {
             $firebase = new FirebaseController();
             $firebase->removeLive($id);

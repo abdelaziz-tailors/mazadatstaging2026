@@ -28,7 +28,7 @@ class AddPieceRequest extends FormRequest
     {
         return [
             'age' => 'nullable|string|max:255',
-            'weight' => 'nullable|numeric',
+            'gender' => 'nullable|string|max:255',
             'identifier' => 'nullable|string|max:255',
             'baham_count' => 'nullable|string|max:255',
         ];
@@ -37,7 +37,7 @@ class AddPieceRequest extends FormRequest
     public function messages()
     {
         return [
-            'weight.numeric' => TranslationHelper::translate('weight must be a number.'),
+            'gender.string' => trans('validation.head_gender_string'),
         ];
     }
 
@@ -53,6 +53,7 @@ class AddPieceRequest extends FormRequest
             'code' => 422,
             'success' => false,
             'message' => $validator->errors()->first(),
+            'errors' => $validator->errors()->toArray(),
         ], 422));
     }
 }

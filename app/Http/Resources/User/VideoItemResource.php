@@ -41,6 +41,7 @@ class VideoItemResource extends JsonResource
 
         $data = [
             'id' => $this->id ??'',
+            'is_favorites' => $this->isfavorite->isNotEmpty(),
             // 'lineage_title'=>app()->getLocale()=='en'? $this['title']??'' :$this['title_ar']??'',
             // 'lineage_title_en' => $this->title ??'',
             // 'lineage_title_ar' => $this->title_ar ??'',
@@ -61,7 +62,7 @@ class VideoItemResource extends JsonResource
             // 'age'=>$this->primaryPiece()?->age,
             // 'age_type'=>$this->primaryPiece()?->age_type,
             // 'type'=>$this['type'],
-            // 'weight'=>$this->primaryPiece()?->weight,
+            // 'gender'=>$this->primaryPiece()?->gender,
             // 'start_price'=>$this->videoLive->start_price ?? $this['start_price'],
             'bidding'=>$this['bidding'],
             'finished_price'=>$this['finished_price'],

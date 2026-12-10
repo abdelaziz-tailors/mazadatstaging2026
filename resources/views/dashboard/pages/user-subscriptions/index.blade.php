@@ -22,8 +22,8 @@
 .md-us-filters {
     padding: 20px;
     margin-bottom: 20px;
-    background: #f9fbf9;
-    border: 1px solid #e4ece6;
+    background: var(--md-surface-2);
+    border: 1px solid var(--md-border);
     border-radius: 14px;
 }
 
@@ -32,7 +32,7 @@
     align-items: center;
     gap: 9px;
     margin-bottom: 18px;
-    color: #3d5f45;
+    color: var(--md-brand);
     font-size: 16px;
     font-weight: 700;
 }
@@ -51,7 +51,7 @@
 .md-us-field label {
     display: block;
     margin-bottom: 8px;
-    color: #627469;
+    color: var(--md-text-muted);
     font-size: 13px;
     font-weight: 600;
 }
@@ -63,15 +63,15 @@
     max-width: 100%;
     min-width: 0;
     min-height: 42px;
-    border: 1px solid #dce6df;
+    border: 1px solid var(--md-border);
     border-radius: 9px;
-    background-color: #fff;
+    background-color: var(--md-surface);
     box-sizing: border-box;
 }
 
 .md-us-field .form-control:focus,
 .md-us-field .form-select:focus {
-    border-color: #3d5f45;
+    border-color: var(--md-brand);
     box-shadow: 0 0 0 3px rgba(61, 95, 69, .1);
 }
 
@@ -84,17 +84,17 @@
 .md-us-reset {
     width: 100%;
     min-height: 42px;
-    background: #eaf2ec;
-    color: #3d5f45;
-    border: 1px solid #cbded1;
+    background: var(--md-brand-soft);
+    color: var(--md-brand);
+    border: 1px solid var(--md-border);
     border-radius: 9px;
     font-weight: 600;
 }
 
 .md-us-reset:hover {
-    background: #3d5f45;
-    border-color: #3d5f45;
-    color: #fff;
+    background: var(--md-action);
+    border-color: var(--md-brand);
+    color: var(--md-on-action);
 }
 
 /* DataTables controls outside the scrolling table. */
@@ -141,7 +141,7 @@
     gap: 10px;
     width: 100%;
     margin: 0;
-    color: #627469;
+    color: var(--md-text-muted);
 }
 
 .md-us-search .dataTables_filter input {
@@ -150,7 +150,7 @@
     min-width: 0;
     min-height: 42px;
     margin: 0 !important;
-    border: 1px solid #dce6df;
+    border: 1px solid var(--md-border);
     border-radius: 9px;
 }
 
@@ -179,7 +179,7 @@
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
     scrollbar-width: thin;
-    scrollbar-color: #b8c9bd #f0f4f1;
+    scrollbar-color: var(--md-control-border) var(--md-surface-2);
 }
 
 .md-us-table-scroll #data-table {
@@ -270,6 +270,41 @@
 
 
 @section('content')
+@if(isset($plans))
+    @if($current)
+        <div class="card"><div class="card-body">
+            <h4>{{ TranslationHelper::translate('Subscription Details') }}</h4>
+            <p>{{ TranslationHelper::translate('Package') }}: {{ json_decode($current->package_snapshot['name'] ?? '{}', true)[app()->getLocale()] ?? optional($current->package)->name ?? '-' }}</p>
+            <p>{{ TranslationHelper::translate('Status') }}: {{ TranslationHelper::translate($current->isActive() ? 'Active' : 'Inactive') }}</p>
+            <p>{{ TranslationHelper::translate('Started At') }}: {{ $current->started_at ?? $current->created_at }} / {{ TranslationHelper::translate('Expires At') }}: {{ $current->expires_at }}</p>
+            <p>{{ TranslationHelper::translate('Auctions Limit') }}: {{ $current->auctions_limit }} / {{ TranslationHelper::translate('Used Auctions') }}: {{ $current->used_auctions }} / {{ TranslationHelper::translate('Remaining Auctions') }}: {{ $current->remaining_auctions }}</p>
+        </div></div>
+    @endif
+    <div class="row">
+    @foreach($plans as $plan)
+        <div class="col-md-4"><div class="card {{ $current && $current->package_id == $plan->id ? 'border border-success' : '' }}"><div class="card-body">
+            <h4>{{ json_decode($plan->name, true)[app()->getLocale()] ?? '-' }}</h4>
+            @if($current && $current->package_id == $plan->id)<span class="badge bg-success">{{ TranslationHelper::translate('Current Package') }}</span>@endif
+            <p>{{ json_decode($plan->description, true)[app()->getLocale()] ?? '-' }}</p>
+            @foreach($plan->featuresList() as $feature)<p>{{ $feature }}</p>@endforeach
+            <p>{{ TranslationHelper::translate('Auctions Limit') }}: {{ $plan->auctions_limit }}</p>
+            <form method="POST" action="{{ route('admin.user-subscriptions.store') }}">
+                @csrf
+                <input type="hidden" name="package_id" value="{{ $plan->id }}">
+                <select name="subscription_type" class="form-control">
+                    <option value="monthly">{{ TranslationHelper::translate('Monthly') }} &mdash; {{ $plan->monthly_price }}</option>
+                    <option value="annual">{{ TranslationHelper::translate('Annual') }} &mdash; {{ $plan->annual_price }}</option>
+                </select>
+                <button class="btn btn-primary mt-2" {{ $history->contains(function ($entry) { return $entry->isPending(); }) ? 'disabled' : '' }}>{{ TranslationHelper::translate('Subscribe') }}</button>
+            </form>
+        </div></div></div>
+    @endforeach
+    </div>
+    <div class="card"><div class="card-body table-responsive"><table class="table">
+        <thead><tr><th>{{ TranslationHelper::translate('ID') }}</th><th>{{ TranslationHelper::translate('Status') }}</th><th>{{ TranslationHelper::translate('Started At') }}</th><th>{{ TranslationHelper::translate('Expires At') }}</th></tr></thead>
+        <tbody>@foreach($history as $entry)<tr><td>{{ $entry->id }}</td><td>{{ TranslationHelper::translate(ucfirst($entry->status)) }}</td><td>{{ $entry->started_at }}</td><td>{{ $entry->expires_at }}</td></tr>@endforeach</tbody>
+    </table></div></div>
+@else
 @include('dashboard.partials.page-header', [
     'title' => TranslationHelper::translate('User Subscriptions'),
     'icon' => 'fa-solid fa-briefcase',
@@ -444,9 +479,11 @@
 </div>
 <!--end::Card-->
 
+@endif
 @endsection
 
 @section('scripts_lib')
+@if(!isset($plans))
 <script src="{{asset('dashboard/plugins/datatables/datatables.min.js')}}"></script>
 <script>
     $('#data-table').DataTable({
@@ -514,5 +551,5 @@
         $('#data-table').DataTable().search('').draw(true);
     });
 </script>
+@endif
 @endsection
-

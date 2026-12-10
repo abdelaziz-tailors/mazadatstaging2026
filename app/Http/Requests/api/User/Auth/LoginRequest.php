@@ -24,13 +24,18 @@ class LoginRequest extends FormRequest
      *
      * @return array
      */
+    protected function prepareForValidation()
+    {
+        // Account resolution belongs to the role-scoped login query.
+    }
+
     public function rules()
     {
         return [
-            'phone' => 'nullable|required_without:email',
+            'phone' => 'nullable|string|required_without:email',
             'email' => 'nullable|email|required_without:phone',
-            'password' => 'required',
-            'user_type' => 'required|in:buyer,vendor,buyer_vendor,seller',
+            'password' => 'required|string',
+            'user_type' => 'required|string|in:buyer,vendor,buyer_vendor,seller',
         ];
     }
 

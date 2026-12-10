@@ -149,6 +149,7 @@ class VideoController extends Controller
             'date_end_at'         => 'required|date|after_or_equal:date_start_at',
             'time_start_at'       => 'required',
             'time_end_at'         => 'required',
+            'timezone'            => 'required|timezone',
             'type'                => 'required|in:live,recorded,photo',
             'city_id'             => 'nullable|exists:cities,id',
             'information'         => 'nullable|string',
@@ -159,7 +160,7 @@ class VideoController extends Controller
             'image.*'             => 'nullable|file|mimes:jpg,jpeg,png,gif,webp|max:5120',
             'start_price' => 'required|numeric|min:0',
             'commission_amount' => 'nullable|min:0',
-            'commission_payer' => 'nullable|in:buyer,seller',
+            'commission_payer' => 'required|in:buyer,seller',
             'service_fee' => 'nullable|min:0',
         ];
         if (! $isPartner) {
@@ -169,6 +170,20 @@ class VideoController extends Controller
         }
 
         $request->validate($rules);
+        $utcSchedule = \App\Support\AuctionScheduleUtc::fromFields(
+            $request->only(['date_start_at', 'time_start_at', 'date_end_at', 'time_end_at']),
+            $request->input('timezone')
+        );
+        if (in_array($request->input('type'), ['live', 'recorded'], true) &&
+            \Carbon\CarbonImmutable::parse($utcSchedule['schedule_start_utc'], 'UTC')->lte(now('UTC'))) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                ($request->input('date_start_at') < now($request->input('timezone'))->format('Y-m-d')
+                    ? 'date_start_at' : 'time_start_at') => 'موعد بدء المزاد يجب أن يكون في المستقبل.'
+            ]);
+        }
+
+
+
 
         $partnersType = $isPartner ? 'single' : $request->partners_type;
         $partnerId = $isPartner
@@ -188,7 +203,7 @@ class VideoController extends Controller
             }
         }
 
-        $data=LiveVideo::create([
+        $data=app(\App\Services\SubscriptionService::class)->createAuction([
             'title'=>$request->title,
             'title_ar'=>$request->title_ar,
             'user_id' => $userId,
@@ -200,6 +215,9 @@ class VideoController extends Controller
             'date_end_at' => $request->date_end_at,
             'time_start_at' => $request->time_start_at,
             'time_end_at' => $request->time_end_at,
+            'schedule_start_utc' => $utcSchedule['schedule_start_utc'],
+            'schedule_end_utc' => $utcSchedule['schedule_end_utc'],
+            'schedule_timezone' => $utcSchedule['schedule_timezone'],
             'terms_conditions' => $request->terms_conditions,
             'terms_conditions_ar' => $request->terms_conditions_ar,
             'city_id' => $request->city_id,
@@ -213,7 +231,7 @@ class VideoController extends Controller
             'service_fee' => $request->filled('service_fee') ?  $request->service_fee : null,
         ]);
         try {
-            $firebase = new FirebaseController();
+            $firebase = app(FirebaseController::class);
             $firebase->create($data);
         }
         catch(\Exception $t){}
@@ -248,12 +266,14 @@ class VideoController extends Controller
             $tokens_en,
             $notification_record['title_en'],
             $notification_record['body_en'],
+            [], true,
         ));
         // Send using job queue
         dispatch(new SendFCMNotification(
             $tokens_ar,
             $notification_record['title_ar'],
             $notification_record['body_ar'],
+            [], true,
         ));
     }catch(\Exception $t){}
 
@@ -314,6 +334,7 @@ class VideoController extends Controller
             'date_end_at'         => 'required|date|after_or_equal:date_start_at',
             'time_start_at'       => 'required',
             'time_end_at'         => 'required',
+            'timezone'            => 'required|timezone',
             'type'                => 'required|in:live,recorded,photo',
             'city_id'             => 'nullable|exists:cities,id',
             'information'         => 'nullable|string',
@@ -334,6 +355,20 @@ class VideoController extends Controller
         }
 
         $request->validate($rules);
+        $utcSchedule = \App\Support\AuctionScheduleUtc::fromFields(
+            $request->only(['date_start_at', 'time_start_at', 'date_end_at', 'time_end_at']),
+            $request->input('timezone')
+        );
+        if (in_array($request->input('type'), ['live', 'recorded'], true) &&
+            \Carbon\CarbonImmutable::parse($utcSchedule['schedule_start_utc'], 'UTC')->lte(now('UTC'))) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                ($request->input('date_start_at') < now($request->input('timezone'))->format('Y-m-d')
+                    ? 'date_start_at' : 'time_start_at') => 'موعد بدء المزاد يجب أن يكون في المستقبل.'
+            ]);
+        }
+
+
+
         PartnerDashboardScope::ensureOwnLiveVideo($live_video);
 
         $partnersType = $isPartner ? 'single' : $request->partners_type;
@@ -357,6 +392,9 @@ class VideoController extends Controller
             'date_end_at' => $request->date_end_at,
             'time_start_at' => $request->time_start_at,
             'time_end_at' => $request->time_end_at,
+            'schedule_start_utc' => $utcSchedule['schedule_start_utc'],
+            'schedule_end_utc' => $utcSchedule['schedule_end_utc'],
+            'schedule_timezone' => $utcSchedule['schedule_timezone'],
             'terms_conditions' => $request->terms_conditions,
             'terms_conditions_ar' => $request->terms_conditions_ar,
             'city_id' => $request->city_id,

@@ -107,7 +107,7 @@ Route::group(['prefix' => 'user', 'namespace' => 'User'], function () {
         ->withoutMiddleware('APISettings')
         ->name('api.seller-invoice.pdf');
 
-        Route::post('seller-submissions', 'SellerSubmissionController@store');
+        Route::post('seller-submissions', 'SellerSubmissionController@store')->middleware('auth:api');
 
 //    });
 
@@ -158,6 +158,7 @@ Route::group(['middleware' => ['auth:api']], function() {
             });
 
             Route::get('seller-submissions/my-list', 'SellerSubmissionController@myList');
+            Route::match(['post', 'put'], 'seller-submissions/{id}', 'SellerSubmissionController@update');
             Route::get('seller-submissions/{id}', 'SellerSubmissionController@show');
 
             Route::group(['prefix' => 'follow'], function(){
@@ -222,6 +223,7 @@ Route::group(['middleware' => ['auth:api']], function() {
             });
             Route::group(['prefix' => 'auctions'], function(){
                 Route::post('add', 'AuctionVideoController@add');
+                Route::delete('{bid_id}', 'AuctionVideoController@destroy');
                 Route::post('add-replay', 'AuctionVideoController@addReplay');
                 Route::group(['prefix' => 'like'], function(){
                     Route::post('add/{id}', 'AuctionVideoController@addLike');
@@ -274,6 +276,9 @@ Route::group(['middleware' => ['auth:api']], function() {
             Route::post('transfer', 'LiveVideoItemTransferController@transfer');
 
             Route::group(['prefix' => 'items'], function(){
+                Route::get('favorites/list', 'LiveVideoItemFavoriteController@index');
+                Route::post('favorites/add/{id}', 'LiveVideoItemFavoriteController@add');
+                Route::post('favorites/unfavorited/{id}', 'LiveVideoItemFavoriteController@unfavorited');
                 Route::post('add/{id}', 'LiveVideoItemController@add');
                 Route::post('update/{id}', 'LiveVideoItemController@update');
                 Route::post('delete/{id}', 'LiveVideoItemController@delete');

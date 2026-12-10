@@ -1,17 +1,6 @@
 
 <div class="row auction-create-form">
 
-                @if ($errors->any())
-                    <div class="col-12">
-                        <div class="alert alert-danger">
-                            <ul class="mb-0">
-                                @foreach ($errors->all() as $error)
-                                    <li>{{ $error }}</li>
-                                @endforeach
-                            </ul>
-                        </div>
-                    </div>
-                @endif
 
                 <div class="col-12 auction-section-heading-wrap">
                     <h5 class="mb-3 auction-section-heading"><i class="fa-solid fa-gavel"></i>{{ TranslationHelper::translate('auction_details') }}</h5>
@@ -64,7 +53,36 @@
                 </div>
 
                 <div class="col-lg-6 form-group mb-3 auction-schedule-field">
-                    {!! Form::label('date_start_at', TranslationHelper::translate('date_start') . ' *', ['class'=>'form-label']) !!}
+        
+
+{{-- The browser timezone is submitted with the schedule; UTC is never guessed from IP. --}}
+<input type="hidden" name="timezone" id="auction_timezone" value="">
+@if(isset($data) && !empty($data->schedule_start_utc) && !empty($data->schedule_end_utc) && !$errors->any())
+<input type="hidden" id="auction_existing_start_utc" value="{{ \App\Support\AuctionScheduleUtc::isoUtc($data->schedule_start_utc) }}">
+<input type="hidden" id="auction_existing_end_utc" value="{{ \App\Support\AuctionScheduleUtc::isoUtc($data->schedule_end_utc) }}">
+@endif
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const zoneField = document.getElementById('auction_timezone');
+    if (!zone || !zoneField) { return; }
+    zoneField.value = zone;
+    // Editing a UTC-backed auction: show local wall-clock inputs in this browser.
+    for (const part of ['start', 'end']) {
+        const el = document.getElementById('auction_existing_' + part + '_utc');
+        if (!el || !el.value) { continue; }
+        const date = new Date(el.value);
+        if (isNaN(date.getTime())) { continue; }
+        const pad = n => String(n).padStart(2, '0');
+        const dateInput = document.querySelector('[name="date_' + part + '_at"]');
+        const timeInput = document.querySelector('[name="time_' + part + '_at"]');
+        if (dateInput) dateInput.value = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
+        if (timeInput) timeInput.value = pad(date.getHours()) + ':' + pad(date.getMinutes());
+    }
+});
+</script>
+
+            {!! Form::label('date_start_at', TranslationHelper::translate('date_start') . ' *', ['class'=>'form-label']) !!}
                     {!! Form::date('date_start_at', old('date_start_at', isset($data) ? \Carbon\Carbon::parse($data->date_start_at)->format('Y-m-d') : null), ['class' => 'form-control'.($errors->has('date_start_at') ? ' is-invalid' : ''), 'required']) !!}
                     @error('date_start_at')
                         <span class="text-danger small d-block mt-1">{{ $message }}</span>
@@ -157,7 +175,7 @@
 
                 <div class="col-lg-3 form-group mb-3 auction-fees-payer">
                     {!! Form::label('commission_payer', TranslationHelper::translate('commission_payer'), ['class' => 'form-label md-label-2-lines', 'for' => 'commission_payer']) !!}
-                    <select name="commission_payer" id="commission_payer" class="form-control @error('commission_payer') is-invalid @enderror">
+                    <select name="commission_payer" id="commission_payer" required class="form-control @error('commission_payer') is-invalid @enderror">
                         <option value="">{{ TranslationHelper::translate('commission_payer') }}</option>
                         <option value="buyer" {{ old('commission_payer', isset($data) ? $data->commission_payer : null) == 'buyer' ? 'selected' : '' }}>
                             {{ TranslationHelper::translate('buyer') }}
@@ -282,7 +300,8 @@
     @endif
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.2.1/jquery.min.js"></script>
+
+@push('scripts')
 
 
 @if (!($isPartnerDashboard ?? false))
@@ -304,11 +323,9 @@
 
 
 
-<link href="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/css/select2.min.css" rel="stylesheet" />
-<script src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
 <script>
     $(document).ready(function () {
-        $("select").select2();
+        $('#kt_form_1 select').select2({ width: '100%', dir: document.documentElement.dir });
 
         const terms = document.getElementById('terms_conditions_ar');
         const termsCount = document.getElementById('terms_conditions_ar_count');
@@ -321,3 +338,4 @@
         }
     });
 </script>
+@endpush

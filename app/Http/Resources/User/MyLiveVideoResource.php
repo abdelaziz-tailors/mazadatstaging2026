@@ -42,6 +42,7 @@ class MyLiveVideoResource extends JsonResource
 
         $data = [
             'id' => $this->id ??'',
+            'is_favorites' => $this->isfavorite->isNotEmpty(),
             'title'=>app()->getLocale()=='en'? $this['title']??'' :$this['title_ar']??'',
             'title_en' => $this->title ??'',
             'title_ar' => $this->title_ar ??'',
@@ -65,7 +66,7 @@ class MyLiveVideoResource extends JsonResource
             'video_type'=>$this['type'],
             'partners_type'=>$this['partners_type'],
             'partner'=> New PartnerResource($this->partnerData),
-            'video_items'=> VideoItemResource::collection($this->video_items),
+            'video_items'=> VideoItemResource::collection($this->currentVideoItems),
             'user'=> New UserDataResource($this->user_Video),
 
             // Agora Live Streaming Configuration
@@ -76,11 +77,7 @@ class MyLiveVideoResource extends JsonResource
                 'uid' => $this->user_id ?? 0,
 
             ],
-            'auction_fees' => [
-                'commission_amount' => isset($this->commission_amount) && $this->commission_amount !== null ?  $this->commission_amount : null,
-                'commission_payer' => $this->commission_payer,
-                'service_fee' => isset($this->service_fee) && $this->service_fee !== null ?  $this->service_fee : null,
-            ],
+            'auction_fees' => new AuctionFeesResource($this->resource),
 
         ];
 

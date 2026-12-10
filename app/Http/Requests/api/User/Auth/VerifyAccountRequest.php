@@ -24,11 +24,18 @@ class VerifyAccountRequest extends FormRequest
      *
      * @return array
      */
+    protected function prepareForValidation()
+    {
+        \App\Helpers\MobileNumber::prepare($this);
+    }
+
     public function rules()
     {
         return [
-            'phone' => 'required',
+            'phone' => 'required|string',
+            'user_type' => 'nullable|string|in:buyer,vendor,buyer_vendor,seller',
             'otp' => 'required',
+            'challenge_id' => ['nullable', 'string', 'regex:/^[a-f0-9]{64}$/D'],
         ];
     }
 

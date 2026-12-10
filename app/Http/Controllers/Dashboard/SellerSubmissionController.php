@@ -14,6 +14,7 @@ use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Yajra\DataTables\DataTables;
 
 class SellerSubmissionController extends Controller
@@ -173,12 +174,18 @@ class SellerSubmissionController extends Controller
         $submission = SellerSubmission::findOrFail($id);
         PartnerDashboardScope::ensureOwnSellerSubmission($submission);
 
-        $submission->update([
+        $decision = [
             'status' => 'rejected',
             'review_note' => $request->review_note,
-            'reviewed_by' => Auth::guard('admin')->id(),
-            'reviewed_at' => now(),
-        ]);
+        ];
+        // Some installations have these audit columns; repository migrations do not.
+        if (Schema::hasColumn('seller_submissions', 'reviewed_by')) {
+            $decision['reviewed_by'] = Auth::guard('admin')->id();
+        }
+        if (Schema::hasColumn('seller_submissions', 'reviewed_at')) {
+            $decision['reviewed_at'] = now();
+        }
+        $submission->update($decision);
 
         Toastr::success(TranslationHelper::translate('Rejected Successfully'));
         return redirect()->back();
@@ -187,13 +194,22 @@ class SellerSubmissionController extends Controller
     public function request_edit($id, Request $request)
     {
         $request->validate(['review_note' => 'required|string|max:1000']);
-        $submission = SellerSubmission::findOrFail($id);
-        PartnerDashboardScope::ensureOwnSellerSubmission($submission);
-
-        $submission->update([
-            'status' => 'needs edit',
-            'review_note' => $request->review_note,
-        ]);
+        DB::transaction(function () use ($id, $request) {
+            $submission = SellerSubmission::whereKey($id)->lockForUpdate()->firstOrFail();
+            PartnerDashboardScope::ensureOwnSellerSubmission($submission);
+            $history = $submission->review_history ?? [];
+            if (! $history && $submission->review_note) {
+                $history[] = ['status' => $submission->status, 'note' => $submission->review_note,
+                    'occurred_at' => $submission->updated_at->toISOString()];
+            }
+            $history[] = ['status' => 'needs edit', 'note' => $request->review_note,
+                'admin_id' => Auth::guard('admin')->id(), 'occurred_at' => now()->toISOString()];
+            $submission->update([
+                'status' => 'needs edit',
+                'review_note' => $request->review_note,
+                'review_history' => $history,
+            ]);
+        });
 
         Toastr::success(TranslationHelper::translate('Updated Successfully'));
         return redirect()->back();

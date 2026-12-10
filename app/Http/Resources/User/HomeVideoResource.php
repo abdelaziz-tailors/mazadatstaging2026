@@ -67,6 +67,9 @@ class HomeVideoResource extends JsonResource
             'date_end_at'=>$this['date_end_at'],
             'time_start_at'=>$this['time_start_at'],
             'time_end_at'=>$this['time_end_at'],
+            'schedule_start_utc' => \App\Support\AuctionScheduleUtc::isoUtc($this['schedule_start_utc'] ?? null),
+            'schedule_end_utc' => \App\Support\AuctionScheduleUtc::isoUtc($this['schedule_end_utc'] ?? null),
+            'schedule_timezone' => $this['schedule_timezone'] ?? null,
             'information'=>app()->getLocale()=='en'? $this['information']??'':$this['information_ar']??'',
             'information_en' => $this->information ??'',
             'information_ar' => $this->information_ar ??'',
@@ -79,7 +82,7 @@ class HomeVideoResource extends JsonResource
             'is_favorites'=>$favorites,
             'partner'=> New PartnerResource($this->partnerData),
             'city'=> New CitiesResource($this->city),
-            'video_items'=> VideoItemResource::collection($this->video_items),
+            'video_items'=> VideoItemResource::collection($this->currentVideoItems),
             'user'=> New UserDataResource($this->user_Video),
 
             
@@ -91,11 +94,7 @@ class HomeVideoResource extends JsonResource
                 'uid' => $this->user_id ?? 0,
             ],
             'isHost' => $this['isHost'] ?? null,
-            'auction_fees' => [
-                'commission_amount' => isset($this->commission_amount) && $this->commission_amount !== null ?  $this->commission_amount : null,
-                'commission_payer' => $this->commission_payer,
-                'service_fee' => isset($this->service_fee) && $this->service_fee !== null ?  $this->service_fee : null,
-            ],
+            'auction_fees' => new AuctionFeesResource($this->resource),
 
 
         ];

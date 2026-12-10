@@ -6,10 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\api\User\Auth\ResetPasswordRequest;
 use App\Helpers\TranslationHelper;
 use App\Http\Resources\User\UserResource;
-use App\Models\User\User;
 use App\Traits\HelperTrait;
 use App\Traits\ResponseTrait;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 
 class ResetPasswordController extends Controller
 {
@@ -17,28 +18,35 @@ class ResetPasswordController extends Controller
 
     public function __invoke(ResetPasswordRequest $request)
     {
-        $user = User::where('phone', $request->phone)
-            ->where('password_otp', $request->otp)
-            ->first();
+        return DB::transaction(function () use ($request) {
+            $otpService = app(\App\Services\OtpService::class);
+            $user = $this->passwordResetUser($request->phone, $request->input('user_type'));
 
-        if (! $user) {
-            return $this->failed_response(TranslationHelper::translate('wrong_otp'));
-        }
+            if (! $user || $user->nafath_registration_pending || ! $user->is_verified || ! $user->password_otp
+                || ! $otpService->matches($user->phone, $user->password_otp, $request->otp)) {
+                return $this->failed_response(TranslationHelper::translate('wrong_otp'));
+            }
 
-        if (! $user->expire_at || Carbon::now()->isAfter($user->expire_at)) {
-            return $this->failed_response(TranslationHelper::translate('otp expire'), 403);
-        }
+            if ($otpService->expired($user->expire_at)) {
+                return $this->failed_response(TranslationHelper::translate('otp expire'), 403);
+            }
 
-        $user->password = bcrypt($request->password);
-        $user->password_otp = null;
-        $user->expire_at = null;
-        $user->save();
+            if (Hash::check($request->password, $user->password)) {
+                return $this->failed_response(
+                    TranslationHelper::translate('new_password_must_differ_from_current_password'),
+                    422
+                );
+            }
 
-        $user->token = $user->createToken('MyApp')->accessToken;
+            $user->password = bcrypt($request->password);
+            $otpService->consume($user, 'password_otp');
 
-        return $this->success_response(
-            TranslationHelper::translate('your_password_changed_successfully'),
-            new UserResource($user)
-        );
+            $user->token = $user->createToken('MyApp')->accessToken;
+
+            return $this->success_response(
+                TranslationHelper::translate('your_password_changed_successfully'),
+                new UserResource($user)
+            );
+        }, 3);
     }
 }

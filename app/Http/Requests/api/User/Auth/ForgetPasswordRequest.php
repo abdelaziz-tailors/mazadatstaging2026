@@ -27,7 +27,8 @@ class ForgetPasswordRequest extends FormRequest
     public function rules()
     {
         return [
-            'phone' => 'required',
+            'user_type' => 'nullable|string|in:buyer,vendor,buyer_vendor,seller',
+            'phone' => 'required|string|max:32',
         ];
     }
 

@@ -5,104 +5,64 @@ namespace App\Http\Controllers\api\User\Auth;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\api\User\Auth\RegisterRequest;
 use App\Helpers\TranslationHelper;
-use App\Models\UserOtp;
-use App\Services\SmsService;
 use App\Models\User\User;
+use App\Services\PendingNafathRegistration;
 use App\Traits\HelperTrait;
 use App\Traits\ResponseTrait;
-use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class RegisterController extends Controller
 {
     use HelperTrait, ResponseTrait;
 
-    public function __invoke(RegisterRequest $request, SmsService $smsService)
+    public function __invoke(RegisterRequest $request)
     {
         try {
-            $numbers = config('services.otp.testing')
-                ? (string) config('services.otp.test_code', '1111')
-                : (string) random_int(1000, 9999);
-
-            $expire_at = Carbon::now()->addMinutes(10);
-
-            $commercialRegisterName = null;
-            if (($request->user_type ?? 'buyer') === 'vendor' && $request->hasFile('commercial_register')) {
-                $file = $request->file('commercial_register');
-                $commercialRegisterName = 'vendor-commercial-files/'. mt_rand(11111, 99999).'_'.$file->getClientOriginalName();
-                $file->move(public_path('../storage/app/public/vendor-commercial-files'), $commercialRegisterName);
-            }
-
-            $pendingRegistration = [
-                'type' => 'register',
-                'is_verified' => false,
-                'name' => $request->name,
-                'email' => $request->email,
-                'phone' => $request->phone,
-                'user_name' => $request->user_name,
-                'national_id' => $request->input('national_id'),
-                'user_type' => $request->user_type ?? 'buyer',
-                'city_id' => $request->city,
-                'commercial_register' => $commercialRegisterName,
-                'password' => bcrypt($request->password),
-                'otp' => $numbers,
-                'expire_at' => $expire_at,
-            ];
-
-            $otpRecord = UserOtp::withTrashed()
-                ->where('phone', $request->phone)
-                ->where('type', 'register')
-                ->first();
-
-            if ($otpRecord) {
-                $otpRecord->update(array_merge($pendingRegistration, [
-                    'deleted_at' => null,
-                ]));
-            } else {
-                UserOtp::create($pendingRegistration);
-            }
-
-            if (! config('services.otp.testing')) {
-                $otpResult = $smsService->sendRegistrationOtp(
-                    $request->phone,
-                    (string) $numbers
-                );
-
-                if (! ($otpResult['success'] ?? false)) {
-                    \Log::warning('REGISTER_WHATSAPP_OTP_FAILED', [
-                        'error' => $otpResult['error'] ?? null,
-                        'status' => $otpResult['status'] ?? null,
-                        'response' => $otpResult['response'] ?? null,
-                    ]);
-
-                    throw new \RuntimeException(
-                        $otpResult['error'] ?? 'WhatsApp OTP sending failed'
-                    );
+            $pending = app(PendingNafathRegistration::class);
+            $pending->requireTransactionalTables(['users', 'credential_groups', 'registration_locks']);
+            return DB::transaction(function () use ($request, $pending) {
+                $identity = app(\App\Services\RegistrationIdentity::class);
+                $identity->lock($request->phone);
+                $groupId = $identity->resolve($request->phone, $request->email, $request->password);
+                if (\App\Helpers\MobileNumber::matching(User::withTrashed(), $request->phone)
+                    ->where('user_type', $request->input('user_type') ?: 'buyer')->exists()) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['phone' => TranslationHelper::translate('phone_number_exists')]);
                 }
-
-                \Log::info('REGISTER_WHATSAPP_OTP_SENT', [
-                    'provider_message_id' => $otpResult['provider_message_id'] ?? null,
-                    'provider_status' => $otpResult['provider_status_name'] ?? null,
+                if (! $groupId) {
+                    $groupId = DB::table('credential_groups')->insertGetId([
+                        'phone' => $request->phone, 'email' => $identity->email($request->email),
+                        'password' => bcrypt($request->password),
+                    ]);
+                }
+                $commercialRegisterName = null;
+                if (($request->user_type ?? 'buyer') === 'vendor' && $request->hasFile('commercial_register')) {
+                    $file = $request->file('commercial_register');
+                    $commercialRegisterName = 'vendor-commercial-files/'.mt_rand(11111, 99999).'_'.$file->getClientOriginalName();
+                    $file->move(public_path('../storage/app/public/vendor-commercial-files'), $commercialRegisterName);
+                }
+                $data = $pending->create([
+                    'credential_group_id' => $groupId,
+                    'name' => $request->name, 'email' => $identity->email($request->email),
+                    'phone' => $request->phone, 'user_name' => $request->user_name,
+                    'national_id' => $request->input('national_id'), 'user_type' => $request->user_type ?? 'buyer',
+                    'city_id' => $request->city, 'commercial_register' => $commercialRegisterName,
+                    'password' => DB::table('credential_groups')->where('id', $groupId)->value('password'),
                 ]);
-            } else {
-                \Log::info('REGISTER_TEST_OTP', [
-                    'phone' => $request->phone,
-                ]);
+                return $this->success_response('Continue to Nafath identity verification.', $data);
+            }, 3);
+        } catch (\Illuminate\Validation\ValidationException $exception) {
+            return response()->json(['code' => 422, 'success' => false,
+                'message' => collect($exception->errors())->flatten()->first(), 'errors' => $exception->errors()], 422);
+        } catch (\Illuminate\Database\QueryException $exception) {
+            if (\App\Exceptions\Handler::identityConflict($exception)) {
+                return app(\App\Exceptions\Handler::class)->render($request, $exception);
             }
-
-            return $this->success_response(TranslationHelper::translate('new_otp_has_been_sent'), [
-                'phone' => $request->phone,
-                'expire_at' => $expire_at,
-            ]);
-
-        } catch (\Throwable $th) {
-            return $this->failed_response(TranslationHelper::translate('Something went wrong'),);
+            return $this->failed_response('Registration is unavailable.', 503);
         }
     }
+
     public function UserCheckData(RegisterRequest $request)
     {
-
-
         return $this->success_response(TranslationHelper::translate('successfully'), '');
     }
-
 }

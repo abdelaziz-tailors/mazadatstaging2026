@@ -1,6 +1,7 @@
 <div class="sidebar" id="sidebar">
-    <div class="sidebar-inner slimscroll">
-        <div id="sidebar-menu" class="sidebar-menu">
+    <div class="sidebar-inner">
+        @include('dashboard.partials.navigation-brand', ['subscriberBrand' => true])
+        <nav id="sidebar-menu" class="sidebar-menu" aria-label="{{ __('dashboard-ui.navigation') }}">
             <ul>
                 <li class="menu-title">
                     <span>{{ TranslationHelper::translate('subscriber_main_menu') }}</span>
@@ -43,7 +44,7 @@
 
                 <li class="{{ Request::is(app()->getLocale() . '/admin/partner-finance/invoices*') ? 'active' : '' }}">
                     <a href="{{ route('admin.partner-finance.invoices') }}">
-                        <i class="fa-solid fa-file-invoice"></i>
+                        <i class="fa-solid fa-file-invoice-dollar" aria-hidden="true"></i>
                         <span>{{ TranslationHelper::translate('subscriber_invoices') }}</span>
                     </a>
                 </li>
@@ -116,6 +117,6 @@
                     </a>
                 </li> --}}
             </ul>
-        </div>
+        </nav>
     </div>
 </div>

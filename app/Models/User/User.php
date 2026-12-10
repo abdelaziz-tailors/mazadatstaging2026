@@ -33,7 +33,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class User extends Authenticatable
 {
-    use HasApiTokens;
+    use HasApiTokens { createToken as private issuePassportToken; }
     use HasFactory;
     use Notifiable;
     use SoftDeletes;
@@ -58,13 +58,47 @@ class User extends Authenticatable
      * @var array<int, string>
      */
     protected $hidden = [
+        'registration_reference',
+        'registration_capability_hash',
+        'registration_expires_at',
+        'credential_group_id',
+        'shared_email_key',
         'password',
         'remember_token',
+        'registration_phone_key',
+        'multi_account_phone_key',
+        'registration_email_key',
     ];
 
     protected $casts = [
+        'nafath_registration_pending' => 'boolean',
+        'registration_expires_at' => 'datetime',
         'expire_at' => 'datetime',
     ];
+    public function createToken($name, array $scopes = [])
+    {
+        // Central defense for every application token issuer, including social/reset flows.
+        abort_if($this->nafath_registration_pending, 403, 'Nafath identity verification is required.');
+        return $this->issuePassportToken($name, $scopes);
+    }
+
+    public function validateForPassportPasswordGrant($password)
+    {
+        // OAuth password grants bypass createToken and must enforce the same boundary.
+        return ! $this->nafath_registration_pending
+            && \Illuminate\Support\Facades\Hash::check($password, $this->getAuthPassword());
+    }
+    public function save(array $options = [])
+    {
+        if (! $this->exists || ! $this->isDirty(['phone', 'email', 'password'])) {
+            return parent::save($options);
+        }
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($options) {
+            app(\App\Services\RegistrationIdentity::class)->synchronize($this);
+            return parent::save($options);
+        });
+    }
+
     public function department()
     {
         return $this->belongsTo(Department::class, 'department_id')->withTrashed()->select('id','image', 'name->'.app()->getLocale().' as name');
@@ -230,6 +264,31 @@ class User extends Authenticatable
      *
      * @return array
      */
+    public function availableRoles(): array
+    {
+        $roles = $this->user_type === 'buyer_vendor' ? ['buyer_vendor', 'buyer', 'vendor'] : [$this->user_type];
+        if (\Illuminate\Support\Facades\Schema::hasTable('user_access_roles')) {
+            $roles = array_merge($roles, \Illuminate\Support\Facades\DB::table('user_access_roles')->where('user_id', $this->id)->pluck('role')->all());
+        }
+        return array_values(array_unique(array_filter($roles)));
+    }
+
+    public function hasAccessRole(string $role): bool
+    {
+        return in_array($role, $this->availableRoles(), true);
+    }
+
+    public function scopeWithAccessRole($query, string $role)
+    {
+        return $query->where(function ($query) use ($role) {
+            $types = in_array($role, ['buyer', 'vendor'], true) ? [$role, 'buyer_vendor'] : [$role];
+            $query->whereIn('user_type', $types);
+            if (\Illuminate\Support\Facades\Schema::hasTable('user_access_roles')) {
+                $query->orWhereIn('users.id', \Illuminate\Support\Facades\DB::table('user_access_roles')->select('user_id')->where('role', $role));
+            }
+        });
+    }
+
     public function isVendor(): bool
     {
         return $this->user_type === 'vendor';

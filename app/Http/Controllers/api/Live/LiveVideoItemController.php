@@ -53,10 +53,12 @@ class LiveVideoItemController extends Controller
 
         foreach ($request->lineage_title_ar as $index => $title) {
             // Store the image if provided
-            $imagePath = null;
-            if (!empty($request->image[$index])) {
+            $file = [];
+            $videoPath = null;
+            $healthCertificatePath = null;
+            if ($request->hasFile("image.$index")) {
                 $file = [];
-                foreach ($request->image[$index] as $img) {
+                foreach ($request->file("image.$index", []) as $img) {
                 $filename = Str::uuid() . '.' . $img->getClientOriginalExtension();
                 $img->move(storage_path('app/public/image_video_item'), $filename);
                 $file[] = 'image_video_item/' . $filename;
@@ -116,7 +118,7 @@ class LiveVideoItemController extends Controller
             } else {
                 LiveVideoItemPieceService::syncPieces($add_iteam, LiveVideoItemPieceService::buildSinglePiecePayload([
                     'age' => $request->age[$index] ?? null,
-                    'weight' => $request->weight[$index] ?? null,
+                    'gender' => $request->gender[$index] ?? null,
                     'identifier' => $request->identifier[$index] ?? null,
                     // 'piece_multiplier_number' => $request->piece_multiplier_number[$index] ?? null,
                     'baham_count' => $request->baham_count[$index] ?? null,
@@ -164,29 +166,9 @@ class LiveVideoItemController extends Controller
 
 
 
-        $live_video=LiveVideoItem::where('id',$id)->first();
-        if (!$live_video){
-            return $this->failed_response(TranslationHelper::translate('Live Video Item Not Found'));
-        }
-
-        $hight_pirce=VideoComment::where('id',$request->comment_id)->first();
-
-        $live_video->update([
-            'finished_price'=>$hight_pirce->comment,
-            'user_finished_id'=>$hight_pirce->user_id,
-        ]);
-
-        OrderService::attachWonItem($live_video->fresh());
-
-
-        try {
-            $firebase = new FirebaseController();
-            $firebase->UserAuctions($hight_pirce);
-        }
-        catch(\Exception $t){}
-
-
-
+        $live_video = app(\App\Services\AuctionAwardService::class)->award(
+            (int) $id, (int) $request->comment_id, (int) auth('api')->id()
+        );
         $data= new VideoItemResource($live_video);
         return $this->success_response(TranslationHelper::translate(' Added Successfully '), $data);
     }
@@ -281,11 +263,11 @@ class LiveVideoItemController extends Controller
 
         if ($request->filled('pieces')) {
             LiveVideoItemPieceService::syncPieces($live_video, $request->input('pieces', []));
-        } elseif ($request->hasAny(['age', 'weight', 'identifier', 'age_type'])) {
+        } elseif ($request->hasAny(['age', 'gender', 'identifier', 'age_type'])) {
             LiveVideoItemPieceService::syncPieces($live_video, LiveVideoItemPieceService::buildSinglePiecePayload([
                 'age' => $request->input('age'),
                 'age_type' => $request->input('age_type'),
-                'weight' => $request->input('weight'),
+                'gender' => $request->input('gender'),
                 'identifier' => $request->input('identifier'),
                 'piece_multiplier_number' => $request->input('piece_multiplier_number', $live_video->piece_multiplier_number),
                 'baham_count' => $request->input('baham_count', $live_video->baham_count),
@@ -308,7 +290,13 @@ class LiveVideoItemController extends Controller
         if (!$video){
             return $this->failed_response(TranslationHelper::translate('Item not found'));
         }
-        if ($video->status !='pending'){
+        if (! $this->userOwnsItemsAuction($video)) {
+            return $this->failed_response(TranslationHelper::translate('unauthorized_access'), 403);
+        }
+        if ($video->status != 'pending'
+            || $video->user_finished_id !== null
+            || $video->finished_price !== null
+            || $video->orderItem()->exists()) {
             return $this->failed_response(TranslationHelper::translate('Item Cant Be Deleted'));
         }
 
@@ -397,7 +385,7 @@ class LiveVideoItemController extends Controller
             return response()->json(['success' => false, 'code' => 403, 'message' => TranslationHelper::translate('Un-Authorized Access')], 403);
         }
 
-        LiveVideoItemPieceService::addPiece($item, $request->only(['age', 'weight', 'identifier', 'baham_count']));
+        LiveVideoItemPieceService::addPiece($item, $request->only(['age', 'gender', 'identifier', 'baham_count']));
 
         $item->load('pieces');
 
@@ -422,7 +410,7 @@ class LiveVideoItemController extends Controller
         }
 
         $attributes = [];
-        foreach (['age', 'weight', 'identifier', 'baham_count'] as $field) {
+        foreach (['age', 'gender', 'identifier', 'baham_count'] as $field) {
             if ($request->has($field)) {
                 $attributes[$field] = $request->input($field);
             }
