@@ -27,8 +27,8 @@ The new migration/model persist one recording per auction, immutable driver,
 project/bucket identity, resource ID, sid, storage prefix, state, retry/backoff and
 completion/expiry timestamps. A reconciliation command dispatches a small queue
 job every minute. Started `type=live` auctions with channels are discovered;
-all existing recording rows are reconciled, including deleted auctions and media
-deletion tombstones. This also recovers missed queue work and lifecycle updates
+existing recording rows are reconciled, including deleted auctions and eligible
+media deletion tombstones. This also recovers missed queue work and lifecycle updates
 made outside the API. Acquire and start use separate passes, so startup can take
 up to two scheduler intervals plus queue latency. Only one recording session per
 auction is supported; automatic recorder restarts are deliberately excluded.
@@ -37,8 +37,8 @@ auction is supported; automatic recorder restarts are deliberately excluded.
 owns acquire/start/query/stop and channel readiness REST requests. A broadcaster
 must be present before acquire and start. Channel presence is a readiness signal,
 not proof that media packets are arriving. Query checks recorder availability;
-a missing worker transitions to storage processing. Stop retries failures and
-partial uploads. MP4 objects must exist before replay becomes ready. HLS files
+a missing worker requires a verified MP4 before transitioning to storage processing.
+Stop retries failures and partial uploads. MP4 objects must exist before replay becomes ready. HLS files
 are retained for cleanup but are not exposed through playback.
 
 The replay controller adds authenticated `GET /api/live/replay/{id}`. The first
@@ -53,10 +53,12 @@ until their short expiry; downloaded media cannot be revoked.
 
 Expiry is fixed at the first observed completion timestamp plus 48 hours.
 Cleanup deletes only a validated UUID recording prefix and verifies it is empty.
-It retries failures with exponential backoff (up to one hour), and continues
-sweeping tombstones to remove late uploads. Access expires immediately even if
-physical deletion is delayed. If a recorder is still stopping, expired media is
-removed before further stop attempts. A deleted auction uses discovery time as
+Stop and deletion failures have separate backoffs (up to one hour each).
+Access expires immediately even if physical deletion is delayed. S3 tombstones
+are swept for 72 hours after expiry when `AGORA_RECORDING_S3_LIFECYCLE_CLEANUP=true`.
+Enable that setting only after an S3 lifecycle expiration rule covers later uploads
+under `recordings/agora/` in the recording bucket. The audit rows are retained.
+A deleted auction uses discovery time as
 its completion time because its original timestamp is no longer available.
 
 Added files: recording config, migration/model, reconciliation service/job/command,
@@ -71,7 +73,7 @@ and never call Agora, generate recording tokens or access S3, even if the live
 switch is true. They do not fabricate playable video. An isolated test fixture
 MP4 can be placed under the mock session prefix to exercise replay.
 
-In an approved nonproduction environment, apply only the new migration, enable
+In an approved nonproduction environment, apply the recording migrations, enable
 recording with the mock driver, run the existing scheduler and a queue worker
 listening to `recordings` (or `AGORA_RECORDING_QUEUE`). Start/end an owned live
 auction and verify state transitions, ownership denial and expired cleanup.
@@ -125,7 +127,7 @@ The REST shapes follow Agora's [official recording quickstart](https://github.co
 ## Recovery, deployment and rollback
 
 Deploy only through the normal reviewed release process. Back up the database,
-apply the single new migration (do not rerun unrelated migrations), refresh
+apply the recording migrations, refresh
 configuration and restart supervised workers. Keep mock settings for the initial
 release. No merge, push or deployment was performed by this task.
 
@@ -136,7 +138,8 @@ the persisted resource ID/channel/UID. Once the correct sid is verified, an
 operator can persist it and set status=recording to resume query/stop recovery.
 Never reset an ambiguous session to pending until the original task is proven
 absent/stopped. A stopped task returning 404 can recover through storage inventory;
-partial uploads remain unavailable until stop succeeds or the worker is absent.
+partial uploads remain unavailable until Agora confirms upload or worker absence
+is accompanied by a verified MP4.
 
 Rollback with active live sessions: first stop new live auction starts
 operationally; let reconciliation stop every active recorder, verify stop and

@@ -270,6 +270,24 @@ class LifecycleNotificationTest extends NotificationTestCase
         $this->assertSame(0, Notification::count());
     }
 
+    public function test_owner_cannot_restart_an_ended_auction(): void
+    {
+        $owner = $this->user();
+        $auction = $this->entity('auction', 'end', $owner);
+        Passport::actingAs($owner, [], 'api');
+        $controller = app(\App\Http\Controllers\api\Live\LiveVideoController::class);
+
+        try {
+            $controller->start($auction->id);
+            $this->fail('An ended auction must reject the start');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+
+        $this->assertSame('end', $auction->fresh()->status);
+        $this->assertSame(0, Notification::count());
+    }
+
     public function test_transaction_retry_reloads_state_and_discards_rolled_back_receipts(): void
     {
         $entity = $this->entity('seller', 'pending', $this->user());

@@ -2,10 +2,12 @@
 
 namespace App\Services;
 
+use App\Exceptions\AgoraStartRejected;
 use App\Libraries\Agora\RtcTokenBuilder2;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Http;
 use App\Models\AuctionRecording;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class AgoraService
 {
@@ -83,12 +85,17 @@ class AgoraService
                 throw new \RuntimeException('Recording configuration incomplete');
             }
         }
-        if (config('recording.storage_region') === null) {
-            throw new \RuntimeException('Agora storage region is required');
+        // Agora's published region codes for vendor 1 (Amazon S3).
+        $region = config('recording.storage_region');
+        if ((!is_int($region) && !is_string($region))
+            || !preg_match('/\A(?:0|[1-9][0-9]*)\z/', (string) $region)
+            || !in_array((int) $region, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                18, 19, 20, 21, 22, 24, 25], true)) {
+            throw new \RuntimeException('Invalid Agora storage region');
         }
 
         return Http::withBasicAuth(config('recording.customer_id'), config('recording.customer_secret'))
-            ->acceptJson()->connectTimeout(3)->timeout(10);
+            ->acceptJson()->withOptions(['connect_timeout' => 3])->timeout(10);
     }
 
     public function recordingReady(string $channel): bool
@@ -103,15 +110,18 @@ class AgoraService
             && count($response->json('data.broadcasters', [])) > 0;
     }
 
-    public function recordingRequest(AuctionRecording $recording, string $action): array
+    public function recordingRequest(AuctionRecording $recording, string $action, ?callable $beforeStart = null): array
     {
         if ($recording->driver !== 'agora' || !in_array($action, ['acquire', 'start', 'query', 'stop'], true)) {
             throw new \RuntimeException('Invalid recording operation');
         }
-        $http = $this->recordingHttp();
         if ($recording->app_id !== $this->appId || $recording->bucket !== config('filesystems.disks.s3.bucket')) {
+            if ($action === 'start') {
+                throw new AgoraStartRejected('Recording project or storage changed');
+            }
             throw new \RuntimeException('Recording project or storage changed');
         }
+        $http = $this->recordingHttp();
         $url = 'https://api.agora.io/v1/apps/' . rawurlencode($this->appId) . '/cloud_recording/';
         $url .= $action === 'acquire' ? 'acquire' : 'resourceid/' . rawurlencode($recording->resource_id)
             . ($action === 'start' ? '' : '/sid/' . rawurlencode($recording->sid)) . '/mode/mix/' . $action;
@@ -119,8 +129,9 @@ class AgoraService
         if ($action === 'start') {
             $token = $this->generateToken($recording->channel, (int) $recording->uid);
             if (!$token) {
-                throw new \RuntimeException('Recording token unavailable');
+                throw new AgoraStartRejected('Recording token unavailable');
             }
+            $prefix = app(AuctionRecordingService::class)->prefix($recording, false);
             $request = [
                 'token' => $token,
                 'recordingConfig' => ['channelType' => 1, 'streamTypes' => 2, 'maxIdleTime' => 30,
@@ -131,8 +142,11 @@ class AgoraService
                     'bucket' => config('filesystems.disks.s3.bucket'),
                     'accessKey' => config('filesystems.disks.s3.key'),
                     'secretKey' => config('filesystems.disks.s3.secret'),
-                    'fileNamePrefix' => explode('/', $recording->prefix)],
+                    'fileNamePrefix' => explode('/', $prefix)],
             ];
+            if ($beforeStart !== null) {
+                $beforeStart();
+            }
         } elseif ($action === 'acquire') {
             $request = ['resourceExpiredHour' => 72, 'scene' => 0];
         }
@@ -141,15 +155,36 @@ class AgoraService
             'clientRequest' => $request ?: new \stdClass(),
         ]);
         // Never log responses or exception bodies: they can contain credentials or tokens.
-        if ($response->status() === 404 && in_array($action, ['query', 'stop'], true)) {
-            return ['workerAbsent' => true];
+        $status = $response->status();
+        $absenceKey = null;
+        if (in_array($action, ['query', 'stop'], true)) {
+            $absenceKey = 'agora-worker-absent:' . hash('sha256',
+                $recording->app_id . '/' . $recording->resource_id . '/' . $recording->sid);
+            if ($status === 404) {
+                // Keep both session IDs and retry via reconciliation while Agora fails over.
+                $firstAbsent = Cache::remember($absenceKey, 72 * 3600, function () {
+                    return now()->timestamp;
+                });
+                if (now()->timestamp - $firstAbsent < 90) {
+                    throw new \RuntimeException('Agora recording worker may be failing over');
+                }
+                return ['workerAbsent' => true];
+            }
         }
-        if (!$response->successful() || $response->status() === 206) {
+        if ($action === 'start' && (in_array($status, [401, 403, 404, 429], true)
+            || ($status === 400 && (int) $response->json('code') === 2)
+            || ($status === 500 && (int) $response->json('code') === 502))) {
+            throw new AgoraStartRejected('Agora rejected recording start', $status);
+        }
+        if (!$response->successful() || $status === 206) {
             throw new \RuntimeException('Agora recording request failed');
         }
         $data = $response->json();
         if (!is_array($data)) {
             throw new \RuntimeException('Invalid Agora recording response');
+        }
+        if ($absenceKey !== null) {
+            Cache::forget($absenceKey);
         }
         return $data;
     }

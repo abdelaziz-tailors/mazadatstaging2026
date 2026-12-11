@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\AgoraStartRejected;
 use App\Models\AuctionRecording;
 use App\Models\LiveVideo;
 use Illuminate\Support\Facades\Cache;
@@ -40,35 +41,41 @@ class AuctionRecordingService
                     'app_id' => $driver === 'agora' ? config('services.agora.app_id') : null,
                     'bucket' => $driver === 'agora' ? config('filesystems.disks.s3.bucket') : null,
                     'channel' => $video->agora_channel_name, 'uid' => (string) config('recording.uid'),
-                    'prefix' => 'recordings/' . $driver . '/' . Str::uuid(), 'status' => 'pending',
+                    'prefix' => 'recordings/' . $driver . '/' . str_replace('-', '', (string) Str::uuid()),
+                    'status' => 'pending',
                 ]);
             }
-            if ($recording->retry_at && $recording->retry_at->isFuture()) {
-                return;
+            if (!$recording->retry_at || !$recording->retry_at->isFuture()) {
+                $this->advanceWithRetry($recording, $video);
             }
-            try {
-                $this->advance($recording, $video);
-                $recording->update(['failures' => 0, 'retry_at' => null,
-                    'last_error' => $recording->status === 'start_unknown' ? 'operator_recovery_required' : null]);
-            } catch (\Throwable $exception) {
-                // Persist a safe error code, never upstream response text.
-                $recording->update(['failures' => $recording->failures + 1,
-                    'retry_at' => now()->addSeconds(min(3600, 60 * (2 ** min(6, $recording->failures)))),
-                    'last_error' => 'recording_operation_failed']);
+            if ($recording->expires_at && !$recording->expires_at->isFuture()
+                && ($recording->status !== 'deleted' || !$recording->retry_at || !$recording->retry_at->isFuture())
+                && (!$recording->deletion_retry_at || !$recording->deletion_retry_at->isFuture())) {
+                $this->deleteExpiredMedia($recording);
             }
         } finally {
             $lock->release();
         }
     }
 
-    private function advance(AuctionRecording $recording, ?LiveVideo $video): void
+    private function advanceWithRetry(AuctionRecording $recording, ?LiveVideo $video): void
     {
-        if ((!$video || $video->status === 'end') && !$recording->completed_at) {
-            $completed = $video && $video->end_at ? \Carbon\Carbon::parse($video->end_at) : now();
-            $recording->update(['completed_at' => $completed, 'expires_at' => $completed->copy()->addHours(48)]);
+        try {
+            $this->advance($recording, $video);
+            $recording->update(['failures' => 0, 'retry_at' => null,
+                'last_error' => $recording->status === 'start_unknown' ? 'operator_recovery_required' : null]);
+        } catch (\Throwable $exception) {
+            // Persist a safe error code, never upstream response text.
+            $recording->update(['failures' => $recording->failures + 1,
+                'retry_at' => $this->retryAt($recording->failures),
+                'last_error' => $recording->status === 'start_unknown'
+                    ? 'operator_recovery_required' : 'recording_operation_failed']);
         }
-        // Expired media is denied immediately and swept even while stop recovery is failing.
-        if ($recording->expires_at && !$recording->expires_at->isFuture()) {
+    }
+
+    private function deleteExpiredMedia(AuctionRecording $recording): void
+    {
+        try {
             $disk = Storage::disk($recording->disk);
             $prefix = $this->prefix($recording);
             if (count($disk->allFiles($prefix)) && !$disk->deleteDirectory($prefix)) {
@@ -77,10 +84,26 @@ class AuctionRecordingService
             if (count($disk->allFiles($prefix))) {
                 throw new \RuntimeException('Recording deletion verification failed');
             }
-            if (in_array($recording->status, ['processing', 'ready', 'deleted'], true)) {
-                $recording->update(['status' => 'deleted']);
-                return;
-            }
+            $recording->update([
+                'status' => in_array($recording->status, ['processing', 'ready'], true) ? 'deleted' : $recording->status,
+                'deletion_failures' => 0, 'deletion_retry_at' => null,
+            ]);
+        } catch (\Throwable $exception) {
+            $recording->update(['deletion_failures' => $recording->deletion_failures + 1,
+                'deletion_retry_at' => $this->retryAt($recording->deletion_failures)]);
+        }
+    }
+
+    private function retryAt(int $failures): \Illuminate\Support\Carbon
+    {
+        return now()->addSeconds(min(3600, 60 * (2 ** min(6, $failures))));
+    }
+
+    private function advance(AuctionRecording $recording, ?LiveVideo $video): void
+    {
+        if ((!$video || $video->status === 'end') && !$recording->completed_at) {
+            $completed = $video && $video->end_at ? \Carbon\Carbon::parse($video->end_at) : now();
+            $recording->update(['completed_at' => $completed, 'expires_at' => $completed->copy()->addHours(48)]);
         }
         if (in_array($recording->status, ['starting', 'start_unknown'], true)) {
             // A lost start response cannot safely be retried without its sid.
@@ -96,20 +119,15 @@ class AuctionRecordingService
                 $recording->update(['status' => 'stopping']);
             }
             $result = $this->request($recording, $action);
-            if ($action === 'query' && !empty($result['workerAbsent'])) {
-                $recording->update(['status' => 'processing']);
-            }
-            if ($action === 'stop') {
-                // Upload completion and playable object presence are verified separately.
-                if (empty($result['workerAbsent']) && data_get($result, 'serverResponse.uploadingStatus') !== 'uploaded') {
+            if ($action === 'stop' || !empty($result['workerAbsent'])) {
+                if (data_get($result, 'serverResponse.uploadingStatus') !== 'uploaded'
+                    && (empty($result['workerAbsent']) || !$this->playbackFiles($recording))) {
                     throw new \RuntimeException('Recording upload is incomplete');
                 }
                 $recording->update(['status' => 'processing']);
             }
         }
-        if ($recording->expires_at && !$recording->expires_at->isFuture()
-            && $recording->status === 'processing') {
-            $recording->update(['status' => 'deleted']);
+        if ($recording->expires_at && !$recording->expires_at->isFuture()) {
             return;
         }
         if ($recording->status === 'processing' && count($this->playbackFiles($recording))) {
@@ -128,24 +146,47 @@ class AuctionRecordingService
         }
         if ($recording->status === 'acquired') {
             if ($recording->acquired_at->lt(now()->subMinutes(4))) {
-                $recording->update(['status' => 'pending', 'resource_id' => null]);
+                $recording->update(['status' => 'pending', 'resource_id' => null, 'acquired_at' => null]);
                 return;
             }
             if ($recording->driver === 'agora' && !app(AgoraService::class)->recordingReady($recording->channel)) {
                 return;
             }
-            $recording->update(['status' => 'starting']);
-            $result = $this->request($recording, 'start');
-            if (empty($result['sid'])) {
-                throw new \RuntimeException('Missing recording sid');
+            if (strpos($recording->prefix, '-') !== false) {
+                $recording->update(['prefix' => str_replace('-', '', $this->prefix($recording))]);
+            }
+            try {
+                $result = $this->request($recording, 'start', function () use ($recording) {
+                    $recording->update(['status' => 'starting']);
+                });
+                if (empty($result['sid'])) {
+                    throw new \RuntimeException('Missing recording sid');
+                }
+            } catch (AgoraStartRejected $exception) {
+                if ($recording->status !== 'starting') {
+                    throw $exception;
+                } elseif ($exception->getCode() === 429) {
+                    $recording->update(['status' => 'acquired']);
+                } else {
+                    $recording->update(['status' => 'pending', 'resource_id' => null, 'acquired_at' => null]);
+                }
+                throw $exception;
+            } catch (\Throwable $exception) {
+                if ($recording->status === 'starting') {
+                    $recording->update(['status' => 'start_unknown']);
+                }
+                throw $exception;
             }
             $recording->update(['sid' => $result['sid'], 'status' => 'recording']);
         }
     }
 
-    private function request(AuctionRecording $recording, string $action): array
+    private function request(AuctionRecording $recording, string $action, ?callable $beforeStart = null): array
     {
         if ($recording->driver === 'mock') {
+            if ($beforeStart !== null) {
+                $beforeStart();
+            }
             // No HTTP, token generation, S3 reads/writes or fake playable media.
             return ['resourceId' => 'mock-resource-' . $recording->id,
                 'sid' => 'mock-sid-' . $recording->id,
@@ -154,14 +195,18 @@ class AuctionRecordingService
         if ($recording->driver !== config('recording.driver') || $recording->disk !== 's3') {
             throw new \RuntimeException('Recording driver mismatch');
         }
-        return app(AgoraService::class)->recordingRequest($recording, $action);
+        $agora = app(AgoraService::class);
+        return $beforeStart === null
+            ? $agora->recordingRequest($recording, $action)
+            : $agora->recordingRequest($recording, $action, $beforeStart);
     }
 
-    public function prefix(AuctionRecording $recording): string
+    public function prefix(AuctionRecording $recording, bool $allowLegacy = true): string
     {
+        $segment = $allowLegacy ? '(?:[a-zA-Z0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})' : '[a-zA-Z0-9]{32}';
         if (!in_array($recording->driver, ['mock', 'agora'], true)
             || $recording->disk !== ($recording->driver === 'mock' ? 'local' : 's3')
-            || !preg_match('#^recordings/' . $recording->driver . '/[a-f0-9-]{36}$#D', $recording->prefix)) {
+            || !preg_match('#\Arecordings/' . $recording->driver . '/' . $segment . '\z#', $recording->prefix)) {
             throw new \RuntimeException('Unsafe recording storage prefix');
         }
         if ($recording->driver === 'agora' &&

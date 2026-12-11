@@ -34,6 +34,7 @@ use App\Models\Video;
 use App\Models\VideoComment;
 use App\Models\VideoView;
 use App\Services\AgoraService;
+use App\Services\LifecycleNotificationService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 
@@ -431,16 +432,35 @@ class LiveVideoController extends Controller
             );
         }
 
-        $data = LiveVideo::with('currentVideoItems')->where('user_id', auth('api')->id())->find($id);
+        $data = DB::transaction(function () use ($id) {
+            $data = LiveVideo::with('currentVideoItems')
+                ->where('user_id', auth('api')->id())
+                ->lockForUpdate()
+                ->find($id);
+
+            if (! $data) {
+                return null;
+            }
+
+            $previousStatus = $data->status;
+            $updated = $data->newQuery()->whereKey($data->id)
+                ->where(function ($query) {
+                    $query->where('status', '!=', 'end')->orWhereNull('status');
+                })
+                ->update(['status' => 'start']);
+            abort_if($updated === 0, 409);
+
+            $data->refresh();
+            if ($previousStatus !== $data->status) {
+                app(LifecycleNotificationService::class)->transitioned($data, ['status' => $previousStatus]);
+            }
+
+            return $data;
+        });
+
         if (! $data) {
             return $this->failed_response('المزاد غير موجود');
         }
-
-        abort_if($data->isEnded(), 409);
-
-        $data->update([
-            'status' => 'start',
-        ]);
 
         try {
             $firebase = new FirebaseController();
@@ -458,30 +478,30 @@ class LiveVideoController extends Controller
             return $this->failed_response(TranslationHelper::translate('Un Authenticated'));
         }
 
-        $data = LiveVideo::with('currentVideoItems')
-            ->where('user_id', auth('api')->id())
-            ->find($id);
+        $data = DB::transaction(function () use ($id) {
+            $data = LiveVideo::with('currentVideoItems')
+                ->where('user_id', auth('api')->id())
+                ->lockForUpdate()
+                ->find($id);
+
+            if (! $data || $data->isEnded()) {
+                return $data;
+            }
+
+            $data->update([
+                'status' => 'end',
+                //            'price'=>$hight_pirce->comment,
+                //            'user_price_id'=>$hight_pirce->user_id,
+                'end_at' => date('Y-m-d H:i:s'),
+            ]);
+
+            return $data;
+        });
 
         if (! $data) {
             return $this->failed_response(TranslationHelper::translate('Live Video Not Found'));
         }
 
-        // Ending an already-ended auction must be idempotent.
-        if ($data->isEnded()) {
-            return $this->success_response(
-                TranslationHelper::translate(' Added Successfully '),
-                new MyLiveVideoResource($data)
-            );
-        }
-
-        $hight_pirce = VideoComment::where('video_id', $id)->orderByDesc('comment')->first();
-
-        $data->update([
-            'status' => 'end',
-            //            'price'=>$hight_pirce->comment,
-            //            'user_price_id'=>$hight_pirce->user_id,
-            'end_at' => date('Y-m-d H:i:s'),
-        ]);
         try {
             $firebase = new FirebaseController();
             $firebase->removeLive($id);

@@ -10,7 +10,8 @@ class AuctionRecording extends Model
     protected $hidden = ['resource_id', 'sid', 'channel', 'uid', 'prefix', 'last_error'];
     protected $casts = [
         'acquired_at' => 'datetime', 'completed_at' => 'datetime',
-        'expires_at' => 'datetime', 'retry_at' => 'datetime',
+        'expires_at' => 'datetime', 'retry_at' => 'datetime', 'deletion_retry_at' => 'datetime',
+        'deletion_failures' => 'integer',
     ];
 
     public function auction()
