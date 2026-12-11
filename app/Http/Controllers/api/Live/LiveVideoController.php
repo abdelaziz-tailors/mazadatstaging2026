@@ -34,7 +34,6 @@ use App\Models\Video;
 use App\Models\VideoComment;
 use App\Models\VideoView;
 use App\Services\AgoraService;
-use App\Services\LifecycleNotificationService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 
@@ -442,17 +441,9 @@ class LiveVideoController extends Controller
                 return null;
             }
 
-            $previousStatus = $data->status;
-            $updated = $data->newQuery()->whereKey($data->id)
-                ->where(function ($query) {
-                    $query->where('status', '!=', 'end')->orWhereNull('status');
-                })
-                ->update(['status' => 'start']);
-            abort_if($updated === 0, 409);
-
-            $data->refresh();
-            if ($previousStatus !== $data->status) {
-                app(LifecycleNotificationService::class)->transitioned($data, ['status' => $previousStatus]);
+            abort_if($data->isEnded(), 409);
+            if ($data->status !== 'start') {
+                $data->update(['status' => 'start']);
             }
 
             return $data;
@@ -463,8 +454,13 @@ class LiveVideoController extends Controller
         }
 
         try {
-            $firebase = new FirebaseController();
-            $firebase->ChangeLiveStatus($id, 'start');
+            // Keep a delayed Firebase start from recreating a live entry after end.
+            DB::transaction(function () use ($id) {
+                $current = LiveVideo::lockForUpdate()->find($id);
+                if ($current && $current->status === 'start') {
+                    app(FirebaseController::class)->ChangeLiveStatus($id, 'start');
+                }
+            });
         } catch (\Exception $t) {
         }
 
@@ -503,8 +499,7 @@ class LiveVideoController extends Controller
         }
 
         try {
-            $firebase = new FirebaseController();
-            $firebase->removeLive($id);
+            app(FirebaseController::class)->removeLive($id);
         } catch (\Exception $t) {
         }
 

@@ -206,7 +206,7 @@ class AuctionRecordingTest extends TestCase
         $this->app->instance(AgoraService::class, $agora);
         $video->update(['status' => 'end', 'end_at' => now()]);
         $this->assertSame('stopping', $this->tick($video)->status);
-        $this->assertSame('recording_operation_failed', $recording->fresh()->last_error);
+        $this->assertSame('recording_stop_failed', $recording->fresh()->last_error);
         $this->tick($video); // backoff suppresses a second request
         $recording->update(['retry_at' => now()->subSecond()]);
         $agora->shouldReceive('recordingRequest')->once()->andReturn(['serverResponse' => ['uploadingStatus' => 'uploaded']]);
@@ -216,6 +216,39 @@ class AuctionRecordingTest extends TestCase
         $recording->update(['prefix' => 'recordings/agora/' . \Illuminate\Support\Str::uuid(),
             'bucket' => config('filesystems.disks.s3.bucket')]);
         $this->assertSame('processing', $this->tick($video)->status);
+    }
+
+    public function test_stale_job_cannot_start_after_another_worker_claims_the_recording(): void
+    {
+        $video = $this->video();
+        $recording = $this->tick($video);
+        $recording->update(['driver' => 'agora', 'disk' => 's3']);
+        config(['recording.driver' => 'agora']);
+
+        $agora = $this->mock(AgoraService::class);
+        $agora->shouldReceive('recordingReady')->once()->andReturnUsing(function () use ($video) {
+            // Interleave workers after the first reads "acquired", simulating lost cache ownership.
+            \Illuminate\Support\Facades\Cache::lock('auction-recording:' . $video->id)->forceRelease();
+            (new ReconcileAuctionRecording($video->id))->handle(app(AuctionRecordingService::class));
+            return true;
+        });
+        $agora->shouldReceive('recordingReady')->once()->andReturn(true);
+        $starts = 0;
+        $agora->shouldReceive('recordingRequest')->twice()->andReturnUsing(
+            function ($row, $action, $claim) use (&$starts) {
+                $this->assertSame('start', $action);
+                $claim();
+                $starts++;
+                return ['sid' => 'winning-session'];
+            }
+        );
+
+        (new ReconcileAuctionRecording($video->id))->handle(app(AuctionRecordingService::class));
+
+        $this->assertSame(1, $starts);
+        $this->assertSame('recording', $recording->fresh()->status);
+        $this->assertSame('winning-session', $recording->fresh()->sid);
+        $this->assertSame(0, $recording->fresh()->failures);
     }
 
     public function test_expired_stop_and_deletion_keep_separate_retry_state(): void

@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Exceptions\AgoraStartRejected;
+use App\Exceptions\RecordingClaimLost;
 use App\Models\AuctionRecording;
 use App\Models\LiveVideo;
 use Illuminate\Support\Facades\Cache;
@@ -64,12 +65,28 @@ class AuctionRecordingService
             $this->advance($recording, $video);
             $recording->update(['failures' => 0, 'retry_at' => null,
                 'last_error' => $recording->status === 'start_unknown' ? 'operator_recovery_required' : null]);
+        } catch (RecordingClaimLost $exception) {
+            $recording->refresh();
         } catch (\Throwable $exception) {
             // Persist a safe error code, never upstream response text.
+            $error = match ($recording->status) {
+                'pending' => 'recording_acquire_failed',
+                'acquired' => 'recording_start_failed',
+                'recording' => 'recording_query_failed',
+                'stopping' => 'recording_stop_failed',
+                'processing' => 'recording_playback_check_failed',
+                default => 'recording_operation_failed',
+            };
+            if ($exception instanceof AgoraStartRejected) {
+                $error = 'recording_start_rejected';
+                if (in_array($exception->getCode(), [400, 401, 403, 404, 429, 500], true)) {
+                    $error .= '_http_' . $exception->getCode();
+                }
+            }
             $recording->update(['failures' => $recording->failures + 1,
                 'retry_at' => $this->retryAt($recording->failures),
                 'last_error' => $recording->status === 'start_unknown'
-                    ? 'operator_recovery_required' : 'recording_operation_failed']);
+                    ? 'operator_recovery_required' : $error]);
         }
     }
 
@@ -111,7 +128,8 @@ class AuctionRecordingService
             return;
         }
         if ($recording->completed_at && in_array($recording->status, ['pending', 'acquired'], true)) {
-            $recording->update(['status' => 'deleted']);
+            $this->transitionBeforeStart($recording, ['status' => 'deleted']);
+            return;
         }
         if (in_array($recording->status, ['recording', 'stopping'], true)) {
             $action = $recording->completed_at ? 'stop' : 'query';
@@ -141,12 +159,16 @@ class AuctionRecordingService
             if (empty($result['resourceId'])) {
                 throw new \RuntimeException('Missing recording resource');
             }
-            $recording->update(['resource_id' => $result['resourceId'], 'acquired_at' => now(), 'status' => 'acquired']);
+            $this->transitionBeforeStart($recording, [
+                'resource_id' => $result['resourceId'], 'acquired_at' => now(), 'status' => 'acquired',
+            ]);
             return;
         }
         if ($recording->status === 'acquired') {
             if ($recording->acquired_at->lt(now()->subMinutes(4))) {
-                $recording->update(['status' => 'pending', 'resource_id' => null, 'acquired_at' => null]);
+                $this->transitionBeforeStart($recording, [
+                    'status' => 'pending', 'resource_id' => null, 'acquired_at' => null,
+                ]);
                 return;
             }
             if ($recording->driver === 'agora' && !app(AgoraService::class)->recordingReady($recording->channel)) {
@@ -156,8 +178,8 @@ class AuctionRecordingService
                 $recording->update(['prefix' => str_replace('-', '', $this->prefix($recording))]);
             }
             try {
-                $result = $this->request($recording, 'start', function () use ($recording) {
-                    $recording->update(['status' => 'starting']);
+                $result = $this->request($recording, 'start', function () use ($recording): void {
+                    $this->transitionBeforeStart($recording, ['status' => 'starting']);
                 });
                 if (empty($result['sid'])) {
                     throw new \RuntimeException('Missing recording sid');
@@ -179,6 +201,22 @@ class AuctionRecordingService
             }
             $recording->update(['sid' => $result['sid'], 'status' => 'recording']);
         }
+    }
+
+    private function transitionBeforeStart(AuctionRecording $recording, array $changes): void
+    {
+        // Fence stale workers if the cache lock expires or is not shared.
+        $claimed = AuctionRecording::whereKey($recording->id)
+            ->where('status', $recording->status)
+            ->where('resource_id', $recording->resource_id)
+            ->where('acquired_at', $recording->acquired_at)
+            ->where('completed_at', $recording->completed_at)
+            ->update($changes);
+
+        if ($claimed !== 1) {
+            throw new RecordingClaimLost();
+        }
+        $recording->forceFill($changes)->syncOriginalAttributes(array_keys($changes));
     }
 
     private function request(AuctionRecording $recording, string $action, ?callable $beforeStart = null): array

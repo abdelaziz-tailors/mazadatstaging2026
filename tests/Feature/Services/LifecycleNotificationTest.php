@@ -288,6 +288,71 @@ class LifecycleNotificationTest extends NotificationTestCase
         $this->assertSame(0, Notification::count());
     }
 
+    public function test_owner_can_repeat_start_in_the_same_second(): void
+    {
+        $this->createAuctionResponseTables();
+        $this->travelTo(now()->startOfSecond());
+        $owner = $this->user();
+        $auction = $this->entity('auction', 'pending', $owner);
+        Passport::actingAs($owner, [], 'api');
+        $this->mock(\App\Http\Controllers\FirebaseController::class)
+            ->shouldReceive('ChangeLiveStatus')->with($auction->id, 'start')->twice();
+        $controller = app(\App\Http\Controllers\api\Live\LiveVideoController::class);
+
+        $this->assertTrue($controller->start($auction->id)->getData()->success);
+        $started = $auction->fresh();
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $this->assertTrue($controller->start($auction->id)->getData()->success);
+            $this->assertSame([], array_values(array_filter(DB::getQueryLog(), function ($query) {
+                return str_starts_with(strtolower($query['query']), 'update "live_videos"');
+            })));
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+        $this->assertSame('start', $auction->fresh()->status);
+        $this->assertSame($started->getRawOriginal('updated_at'), $auction->fresh()->getRawOriginal('updated_at'));
+    }
+
+    public function test_owner_end_persists_an_elapsed_schedule_and_preserves_end_time_on_retry(): void
+    {
+        $this->createAuctionResponseTables();
+        $owner = $this->user();
+        $auction = $this->entity('auction', 'start', $owner);
+        \Illuminate\Support\Facades\Schema::table('live_videos', function ($table) {
+            $table->dateTime('schedule_end_utc')->nullable();
+        });
+        $auction->update(['schedule_end_utc' => now('UTC')->subMinute()->toDateTimeString()]);
+        Passport::actingAs($owner, [], 'api');
+        $this->mock(\App\Http\Controllers\FirebaseController::class)
+            ->shouldReceive('removeLive')->with($auction->id)->twice();
+        $controller = app(\App\Http\Controllers\api\Live\LiveVideoController::class);
+
+        $this->assertFalse($auction->isEnded());
+        $this->assertTrue($controller->end($auction->id)->getData()->success);
+        $ended = $auction->fresh();
+        $this->assertTrue($ended->isEnded());
+        $this->assertNotNull($ended->end_at);
+        $this->assertTrue($controller->end($auction->id)->getData()->success);
+        $this->assertSame($ended->end_at, $auction->fresh()->end_at);
+    }
+
+    private function createAuctionResponseTables(): void
+    {
+        foreach (['video_favorites' => ['video_id', 'user_id'], 'video_views' => ['video_id'],
+            'friends' => ['user_id', 'friend_id']] as $name => $columns) {
+            \Illuminate\Support\Facades\Schema::create($name, function ($table) use ($columns) {
+                $table->id();
+                foreach ($columns as $column) {
+                    $table->unsignedBigInteger($column);
+                }
+                $table->softDeletes();
+            });
+        }
+    }
+
     public function test_transaction_retry_reloads_state_and_discards_rolled_back_receipts(): void
     {
         $entity = $this->entity('seller', 'pending', $this->user());
