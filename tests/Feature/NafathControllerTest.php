@@ -208,8 +208,181 @@ class NafathControllerTest extends TestCase
 
     public function test_route_throttle_limits_abuse(): void
     {
-        for ($i = 0; $i < 10; $i++) { $this->postJson('/api/nafath/request')->assertStatus(422); }
+        for ($i = 0; $i < 5; $i++) {
+            $this->postJson('/api/nafath/request')->assertStatus(422);
+            $this->postJson('/api/v1/nafath/registration/status')->assertStatus(422);
+        }
         $this->postJson('/api/nafath/request')->assertStatus(429);
+    }
+
+    private function legacyRegistration(array $attributes = []): array
+    {
+        return app(\App\Services\PendingNafathRegistration::class)->create($attributes, includeUserId: true);
+    }
+
+    private function legacyHeaders(array $registration): array
+    {
+        return ['X-Registration-Id' => $registration['registration_id'],
+            'X-Registration-Token' => $registration['registration_token']];
+    }
+
+    private function legacyBody($userId): array
+    {
+        return ['nationalId' => '1234567890', 'service' => 'TEST_ONLY', 'user_id' => $userId];
+    }
+
+    public function test_legacy_initiation_returns_only_historical_fields_and_separate_capability(): void
+    {
+        $registration = $this->legacyRegistration();
+        $this->provider([new Response(200, [], '{"transId":"tx","random":"0042","extra":"ignored"}')], $history);
+        $body = $this->legacyBody((string) $registration['user_id']);
+        $headers = $this->legacyHeaders($registration) + ['Accept-Language' => 'fr, en-US;q=0.8'];
+        $response = $this->postJson('/api/nafath/request', $body, $headers)->assertOk();
+        $record = Verification::firstOrFail();
+        $response->assertExactJson(['request_id' => $record->request_id, 'transId' => 'tx', 'random' => '0042']);
+        $capability = $response->headers->get('X-Nafath-Verification-Token');
+        $this->assertIsString($capability);
+        $this->assertSame(64, strlen($capability));
+        $this->assertTrue(hash_equals($record->capability_hash, hash('sha256', $capability)));
+        $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+        $this->assertSame($registration['user_id'], $record->user_id);
+        $this->assertStringContainsString('local=en', $history[0]['request']->getUri()->getQuery());
+        $this->assertSame('TEST_ONLY', json_decode((string) $history[0]['request']->getBody(), true)['service']);
+        $this->postJson('/api/nafath/request', $body, $headers)->assertStatus(409);
+        $sibling = $this->legacyRegistration(['user_type' => 'seller']);
+        $this->postJson('/api/nafath/request', $this->legacyBody($sibling['user_id']), $this->legacyHeaders($sibling))
+            ->assertStatus(409);
+        $this->assertCount(1, $history);
+    }
+
+    public function test_legacy_initiation_rejects_invalid_ownership_identity_and_service_before_transport(): void
+    {
+        $registration = $this->legacyRegistration(['national_id' => '1234567890']);
+        $other = $this->legacyRegistration();
+        $body = $this->legacyBody($registration['user_id']);
+        $headers = $this->legacyHeaders($registration);
+        $this->provider([], $history);
+        $this->postJson('/api/nafath/request', $body + ['registration_id' => $registration['registration_id'],
+            'registration_token' => $registration['registration_token']])->assertStatus(422);
+        foreach ([0, '01', ' 1', -1, true] as $invalidId) {
+            $this->postJson('/api/nafath/request', $this->legacyBody($invalidId), $headers)->assertJsonValidationErrors('user_id');
+        }
+        $this->postJson('/api/nafath/request', $this->legacyBody($other['user_id']), $headers)->assertStatus(404);
+        $this->postJson('/api/nafath/request', $body, ['X-Registration-Token' => str_repeat('0', 64)] + $headers)->assertStatus(404);
+        $this->postJson('/api/nafath/request', $body, ['X-Registration-Id' => $other['registration_id']] + $headers)->assertStatus(404);
+        $this->assertSame(0, Verification::count());
+        $this->assertCount(0, $history);
+    }
+
+    public function test_legacy_initiation_keeps_expiry_and_disabled_feature_guards(): void
+    {
+        $registration = $this->legacyRegistration(['national_id' => '1234567890']);
+        $headers = $this->legacyHeaders($registration);
+        $body = $this->legacyBody($registration['user_id']);
+        $this->provider([], $history);
+        $this->postJson('/api/nafath/request', ['service' => 'UNAPPROVED'] + $body, $headers)->assertJsonValidationErrors('service');
+        $this->postJson('/api/nafath/request', ['nationalId' => '2234567890'] + $body, $headers)->assertJsonValidationErrors('national_id');
+        config(['services.nafath.registration_enabled' => false]);
+        $this->postJson('/api/nafath/request', $body, $headers)->assertStatus(503);
+        DB::table('users')->where('id', $registration['user_id'])->update(['registration_expires_at' => now()->subSecond()]);
+        $this->postJson('/api/nafath/request', $body, $headers)->assertStatus(410);
+        $this->assertCount(0, $history);
+    }
+
+    public function test_legacy_initiation_sanitizes_provider_failure_and_uses_application_locale(): void
+    {
+        config(['app.locale' => 'en']);
+        $registration = $this->legacyRegistration();
+        $this->provider([new Response(502, [], 'synthetic upstream diagnostic')], $history);
+        $response = $this->postJson('/api/nafath/request', $this->legacyBody($registration['user_id']),
+            $this->legacyHeaders($registration) + ['Accept-Language' => '']);
+        $response->assertStatus(502)->assertHeaderMissing('X-Nafath-Verification-Token');
+        $this->assertStringNotContainsString('synthetic upstream diagnostic', $response->getContent());
+        $this->assertStringContainsString('local=en', $history[0]['request']->getUri()->getQuery());
+        $this->assertSame('FAILED', Verification::firstOrFail()->status);
+    }
+
+    public function test_legacy_status_requires_exact_tuple_and_verification_capability(): void
+    {
+        $this->provider([new Response(200, [], '{"transId":"tx","random":"0042"}'),
+            new Response(200, [], '{"transId":"sibling-tx","random":"0042"}'),
+            new Response(200, [], '{"status":"WAITING","extra":"ignored"}')], $history);
+        $attempt = $this->initiate();
+        $sibling = $this->legacyRegistration(['user_type' => 'seller']);
+        app(NafathRegistration::class)->initiate($sibling + ['national_id' => '2234567890', 'locale' => 'ar']);
+        $headers = ['X-Nafath-Verification-Token' => $attempt['verification_token']];
+        $body = ['nationalId' => '1234567890', 'transId' => 'tx', 'random' => '0042'];
+        $path = '/api/nafath/request/status';
+        $this->postJson($path, $body + ['verification_token' => $attempt['verification_token']])->assertStatus(422);
+        $failure = $this->postJson($path, $body, ['X-Nafath-Verification-Token' => str_repeat('0', 64)])->assertStatus(404)->json();
+        foreach (['nationalId' => '1234567890 ', 'transId' => 'TX', 'random' => '42'] as $field => $invalid) {
+            $this->postJson($path, [$field => $invalid] + $body, $headers)->assertStatus(404)->assertExactJson($failure);
+        }
+        $this->postJson($path, ['transId' => 'sibling-tx', 'nationalId' => '2234567890'] + $body, $headers)
+            ->assertStatus(404)->assertExactJson($failure);
+        $this->postJson($path, $body, $headers)->assertOk()->assertExactJson(['status' => 'WAITING', 'identity_verified' => false]);
+        $this->postJson($path, $body, $headers)->assertStatus(429);
+        $this->assertCount(3, $history);
+        $this->assertSame($body, json_decode((string) $history[2]['request']->getBody(), true));
+    }
+
+    /** @dataProvider statuses */
+    public function test_legacy_status_preserves_terminal_status_and_maps_unconfirmed_completion($providerStatus, $localStatus): void
+    {
+        $this->provider([new Response(200, [], '{"transId":"tx","random":"42"}'),
+            new Response(200, [], json_encode(['status' => $providerStatus]))]);
+        $attempt = $this->initiate();
+        $this->postJson('/api/nafath/request/status', ['nationalId' => '1234567890', 'transId' => 'tx', 'random' => '42'],
+            ['X-Nafath-Verification-Token' => $attempt['verification_token']])->assertOk()
+            ->assertExactJson(['status' => $localStatus === 'INDETERMINATE' ? 'WAITING' : $localStatus, 'identity_verified' => false]);
+        $record = Verification::firstOrFail();
+        $this->assertSame($localStatus, $record->status);
+        $this->assertFalse((bool) $record->user->is_active);
+    }
+
+    public function test_legacy_unexpected_exception_does_not_log_or_render_sensitive_values(): void
+    {
+        config(['app.debug' => true]);
+        $this->mock(NafathRegistration::class, function ($mock) {
+            $mock->shouldReceive('status')->once()->andThrow(new \RuntimeException('Synthetic sensitive diagnostic'));
+        });
+        \Illuminate\Support\Facades\Log::shouldReceive('error')->once()->with('Nafath registration request failed.');
+        $this->postJson('/api/nafath/request/status', ['nationalId' => '1234567890', 'transId' => 'tx', 'random' => '42'],
+            ['X-Nafath-Verification-Token' => str_repeat('a', 64)])->assertStatus(500)
+            ->assertExactJson(['message' => 'Registration or identity verification is unavailable.']);
+    }
+
+    public function test_legacy_diagnostics_exclude_requests_and_capability_headers(): void
+    {
+        $originalRequest = request();
+        $request = \Illuminate\Http\Request::create('/api/nafath/request/status', 'POST');
+        $this->app->instance('request', $request);
+        $filters = \Laravel\Telescope\Telescope::$filterUsing;
+        $headers = \Laravel\Telescope\Telescope::$hiddenRequestHeaders;
+        $parameters = \Laravel\Telescope\Telescope::$hiddenRequestParameters;
+
+        try {
+            (new \App\Providers\TelescopeServiceProvider($this->app))->register();
+            $filter = end(\Laravel\Telescope\Telescope::$filterUsing);
+            foreach (['request', 'query', 'exception'] as $type) {
+                $this->assertFalse($filter(\Laravel\Telescope\IncomingEntry::make([])->type($type)));
+            }
+            foreach (['x-registration-id', 'x-registration-token', 'x-nafath-verification-token'] as $header) {
+                $this->assertContains($header, \Laravel\Telescope\Telescope::$hiddenRequestHeaders);
+            }
+
+            $debugbar = \Mockery::mock(\Barryvdh\Debugbar\LaravelDebugbar::class);
+            $debugbar->shouldReceive('isEnabled')->once()->andReturn(true);
+            $debugbar->shouldNotReceive('boot');
+            $middleware = new \Barryvdh\Debugbar\Middleware\InjectDebugbar($this->app, $debugbar);
+            $response = response()->json(['status' => 'WAITING']);
+            $this->assertSame($response, $middleware->handle($request, fn () => $response));
+        } finally {
+            \Laravel\Telescope\Telescope::$filterUsing = $filters;
+            \Laravel\Telescope\Telescope::$hiddenRequestHeaders = $headers;
+            \Laravel\Telescope\Telescope::$hiddenRequestParameters = $parameters;
+            $this->app->instance('request', $originalRequest);
+        }
     }
 
     public function test_migration_preserves_legacy_rows_and_does_not_infer_transactions(): void

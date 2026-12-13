@@ -47,8 +47,9 @@ class RegisterController extends Controller
                     'national_id' => $request->input('national_id'), 'user_type' => $request->user_type ?? 'buyer',
                     'city_id' => $request->city, 'commercial_register' => $commercialRegisterName,
                     'password' => DB::table('credential_groups')->where('id', $groupId)->value('password'),
-                ]);
-                return $this->success_response('Continue to Nafath identity verification.', $data);
+                ], includeUserId: true);
+                return $this->success_response('Continue to Nafath identity verification.', $data)
+                    ->header('Cache-Control', 'private, no-store');
             }, 3);
         } catch (\Illuminate\Validation\ValidationException $exception) {
             return response()->json(['code' => 422, 'success' => false,

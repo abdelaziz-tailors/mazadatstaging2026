@@ -16,4 +16,14 @@ class TrimStrings extends Middleware
         'password',
         'password_confirmation',
     ];
+
+    protected function transform($key, $value)
+    {
+        if (request()->is('api/nafath/request', 'api/nafath/request/status')
+            && in_array($key, ['user_id', 'nationalId', 'service', 'transId', 'random'], true)) {
+            return $value;
+        }
+
+        return parent::transform($key, $value);
+    }
 }

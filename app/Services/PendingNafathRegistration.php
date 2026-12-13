@@ -22,10 +22,10 @@ class PendingNafathRegistration
     }
 
     /** Caller supplies existing validated fields only; never caller-selected pending state or ownership. */
-    public function create(array $attributes): array
+    public function create(array $attributes, bool $includeUserId = false): array
     {
         $this->requireTransactionalTables(['users']);
-        return DB::transaction(function () use ($attributes) {
+        return DB::transaction(function () use ($attributes, $includeUserId) {
             $token = bin2hex(random_bytes(32));
             $user = User::create(array_merge($attributes, [
                 'is_active' => false, 'is_verified' => false, 'nafath_verified_at' => null,
@@ -34,19 +34,21 @@ class PendingNafathRegistration
                 'registration_capability_hash' => hash('sha256', $token),
                 'registration_expires_at' => now()->addMinutes(30),
             ]));
-            return ['registration_id' => $user->registration_reference, 'registration_token' => $token,
+            $response = ['registration_id' => $user->registration_reference, 'registration_token' => $token,
                 'status' => 'PENDING_NAFATH', 'next_step' => 'nafath',
                 'expires_at' => $user->registration_expires_at->toIso8601String()];
+            return $includeUserId ? ['user_id' => $user->getKey()] + $response : $response;
         });
     }
 
-    public function resolve(array $data, bool $lock = false): User
+    public function resolve(array $data, bool $lock = false, ?string $expectedUserId = null): User
     {
         $query = User::where('registration_reference', $data['registration_id']);
         $user = ($lock ? $query->lockForUpdate() : $query)->first();
         abort_unless($user && $user->nafath_registration_pending && ! $user->is_active && ! $user->is_verified
             && $user->registration_capability_hash
-            && hash_equals($user->registration_capability_hash, hash('sha256', $data['registration_token'])),
+            && hash_equals($user->registration_capability_hash, hash('sha256', $data['registration_token']))
+            && ($expectedUserId === null || (string) $user->getKey() === $expectedUserId),
             404, 'Registration not found.');
         abort_unless($user->registration_expires_at && $user->registration_expires_at->isFuture(),
             410, 'Registration continuation has expired.');

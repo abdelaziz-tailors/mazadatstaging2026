@@ -54,8 +54,8 @@ Route::group(['namespace' => 'App\Http\Controllers\api', 'middleware' => ['APISe
 });
 // Nafath
 Route::prefix('nafath')->middleware('throttle:10,1')->group(function () {
-    Route::post('request', [NafathController::class, 'sendRequest']);
-    Route::post('request/status', [NafathController::class, 'getStatus']);
+    Route::post('request', [NafathController::class, 'sendLegacyRequest']);
+    Route::post('request/status', [NafathController::class, 'getLegacyStatus'])->name('nafath.legacy.status');
 
 });
 // ELM shares source addresses across users: keep callback capacity separate from user polling.

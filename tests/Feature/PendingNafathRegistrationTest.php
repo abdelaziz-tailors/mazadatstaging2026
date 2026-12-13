@@ -112,6 +112,9 @@ class PendingNafathRegistrationTest extends TestCase
         $response = $this->postJson('/api/user/register', $this->payload(['city'=>1]))->assertOk()
             ->assertJsonPath('data.next_step', 'nafath')->assertJsonPath('data.status', 'PENDING_NAFATH');
         $user = User::firstOrFail();
+        $response->assertJsonPath('data.user_id', $user->getKey());
+        $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+        $this->assertSame($user->getKey(), app(PendingNafathRegistration::class)->resolve($response->json('data'))->getKey());
         $this->assertFalse((bool)$user->is_active);
         $this->assertFalse((bool)$user->is_verified);
         $this->assertTrue($user->nafath_registration_pending);
@@ -136,6 +139,30 @@ class PendingNafathRegistrationTest extends TestCase
         $this->postJson('/api/user/register', $this->payload())->assertOk();
         $this->postJson('/api/user/register', $this->payload())->assertStatus(422);
         $this->assertSame(1, User::count());
+    }
+
+    public function test_sibling_registration_keeps_shared_credentials_and_scopes_login_and_continuation(): void
+    {
+        $payload = $this->payload(['national_id' => '1234567890']);
+        $buyerId = $this->postJson('/api/user/register', $payload)->assertOk()->json('data.user_id');
+        $buyer = User::findOrFail($buyerId);
+        $buyer->update(['is_active' => true, 'is_verified' => true, 'nafath_verified_at' => now(),
+            'nafath_registration_pending' => false, 'registration_capability_hash' => null]);
+        $seller = ['user_type' => 'seller', 'user_name' => 'sibling_seller'] + $payload;
+        $this->postJson('/api/user/register', $seller)->assertStatus(422)->assertJsonValidationErrors('national_id');
+
+        unset($seller['national_id']);
+        $continuation = $this->postJson('/api/user/register', $seller)->assertOk()->json('data');
+        $pending = app(PendingNafathRegistration::class)->resolve($continuation);
+        $this->assertNotSame($buyer->id, $pending->id);
+        $this->assertSame($continuation['user_id'], $pending->id);
+        $this->assertSame($buyer->credential_group_id, $pending->credential_group_id);
+        $this->assertSame($buyer->password, $pending->password);
+        $this->assertFalse((bool) $pending->is_active);
+        $this->postJson('/api/user/login', ['phone' => $payload['phone'], 'password' => $payload['password'], 'user_type' => 'seller'])
+            ->assertJsonPath('success', false);
+        $this->postJson('/api/user/login', ['phone' => $payload['phone'], 'password' => $payload['password'], 'user_type' => 'buyer'])
+            ->assertJsonPath('success', true)->assertJsonPath('data.token', 'test-token');
     }
 
     public function test_pending_user_cannot_login_receive_tokens_or_use_old_registration_otp(): void
@@ -189,6 +216,7 @@ class PendingNafathRegistrationTest extends TestCase
             'services.nafath.national_id_pattern'=>'/^[0-9]{10}$/D','services.nafath.credential_headers'=>['APP-ID'],
             'services.nafath.APP_ID'=>'test','services.nafath.APP_KEY'=>'test']);
         $continuation = $this->postJson('/api/user/register', $this->payload())->assertOk()->json('data');
+        unset($continuation['user_id']); // Send only the continuation fields accepted by the versioned endpoint.
         $owner = User::firstOrFail();
         $other = app(PendingNafathRegistration::class)->create(['user_name'=>'other']);
         $this->mock(NafathService::class, function ($m) {
@@ -211,6 +239,7 @@ class PendingNafathRegistrationTest extends TestCase
     public function test_expired_continuation_and_changed_national_id_are_rejected(): void
     {
         $continuation = $this->postJson('/api/user/register', $this->payload(['national_id'=>'1234567890']))->assertOk()->json('data');
+        unset($continuation['user_id']);
         config(['services.nafath.server_public_ip'=>'203.0.113.1','services.nafath.transaction_seconds'=>200,'services.nafath.registration_enabled'=>true,'services.nafath.service'=>'TEST_ONLY',
             'services.nafath.national_id_pattern'=>'/^[0-9]{10}$/D','services.nafath.credential_headers'=>['APP-ID'],
             'services.nafath.APP_ID'=>'test','services.nafath.APP_KEY'=>'test']);
