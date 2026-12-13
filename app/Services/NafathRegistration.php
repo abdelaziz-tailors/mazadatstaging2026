@@ -15,11 +15,12 @@ class NafathRegistration
 
     public function __construct(NafathService $provider) { $this->provider = $provider; }
 
-    public function initiate(array $data): array
+    public function initiate(array $data, bool $legacy = false): array
     {
         $pending = app(PendingNafathRegistration::class);
         $pending->requireTransactionalTables(['users', 'nafath_verification_requests']);
-        $pending->resolve($data);
+        $expectedUserId = $legacy ? (string) $data['user_id'] : null;
+        $pending->resolve($data, expectedUserId: $expectedUserId);
         // Fail closed until the actual contract has been reviewed by the operator.
         abort_unless(config('services.nafath.registration_enabled')
             && config('services.nafath.service') && config('services.nafath.national_id_pattern')
@@ -35,8 +36,8 @@ class NafathRegistration
         $identityHash = hash_hmac('sha256', $nationalId, config('app.key'));
         $token = bin2hex(random_bytes(32));
         try {
-            $record = DB::transaction(function () use ($pending, $data, $nationalId, $identityHash, $token, $identityClaim) {
-                $user = $pending->resolve($data, true);
+            $record = DB::transaction(function () use ($pending, $data, $nationalId, $identityHash, $token, $identityClaim, $expectedUserId) {
+                $user = $pending->resolve($data, true, $expectedUserId);
                 if ($user->national_id !== null && $user->national_id !== '' && $user->national_id !== $nationalId) {
                     throw ValidationException::withMessages(['national_id' => 'Identity does not match registration.']);
                 }
@@ -74,15 +75,25 @@ class NafathRegistration
         } catch (QueryException $e) {
             abort(502, 'Identity verification could not be started.');
         }
-        return ['verification_id' => $record->request_id, 'verification_token' => $token,
+        $response = ['verification_id' => $record->request_id, 'verification_token' => $token,
             'status' => 'WAITING', 'random' => $record->random, 'expires_at' => $record->expires_at->toIso8601String()];
+        if ($legacy) {
+            $response['provider_trans_id'] = $record->provider_trans_id;
+        }
+        return $response;
     }
 
-    public function status(array $data): array
+    public function status(array $data, bool $legacy = false): array
     {
-        $record = Verification::where('request_id', $data['verification_id'])->where('purpose', 'registration')->first();
+        $record = Verification::where('purpose', 'registration')
+            ->where($legacy ? 'provider_trans_id' : 'request_id', $legacy ? $data['transId'] : $data['verification_id'])
+            ->first();
         abort_unless($record && $record->capability_hash
             && hash_equals($record->capability_hash, hash('sha256', $data['verification_token'])), 404, 'Verification not found.');
+        if ($legacy) {
+            abort_unless($record->provider_trans_id === $data['transId'] && $record->random === $data['random']
+                && $record->encrypted_national_id === $data['nationalId'], 404, 'Verification not found.');
+        }
         if ($record->status === 'COMPLETED' && $record->consumed_at && $record->callback_verified_at) {
             return ['status' => 'COMPLETED', 'identity_verified' => true];
         }

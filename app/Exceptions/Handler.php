@@ -42,8 +42,34 @@ class Handler extends ExceptionHandler
     public function register()
     {
         $this->reportable(function (Throwable $e) {
-            //
+            if ($this->isNafathRegistrationRequest(request())) {
+                // Raw exceptions may include SQL bindings, provider headers or identity data.
+                if (! request()->is('api/user/register')) {
+                    \Illuminate\Support\Facades\Log::error('Nafath registration request failed.');
+                }
+                return false;
+            }
         });
+    }
+
+    private function isNafathRegistrationRequest($request): bool
+    {
+        return $request->is('api/nafath/*', 'api/v1/nafath/registration/*', 'api/user/register');
+    }
+
+    protected function shouldReturnJson($request, Throwable $e)
+    {
+        return $this->isNafathRegistrationRequest($request) || parent::shouldReturnJson($request, $e);
+    }
+
+    protected function convertExceptionToArray(Throwable $e)
+    {
+        if ($this->isNafathRegistrationRequest(request())) {
+            return ['message' => $this->isHttpException($e) && $e->getStatusCode() < 500
+                ? $e->getMessage() : 'Registration or identity verification is unavailable.'];
+        }
+
+        return parent::convertExceptionToArray($e);
     }
 
     /**

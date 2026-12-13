@@ -121,6 +121,35 @@ class NafathCallbackTest extends \Tests\TestCase
         $this->assertStringNotContainsString($payload['token'], $record->toJson());
     }
 
+    public function test_legacy_client_polls_pending_until_signed_callback_and_can_read_completion_repeatedly(): void
+    {
+        $owner = app(\App\Services\PendingNafathRegistration::class)->create([], includeUserId: true);
+        $sibling = app(\App\Services\PendingNafathRegistration::class)->create(['user_type' => 'seller'], includeUserId: true);
+        $this->provider([new Response(200, [], '{"transId":"tx","random":"0042"}'),
+            new Response(200, [], '{"status":"COMPLETED"}'),
+            new Response(200, [], json_encode(['keys' => [$this->jwk]]))], $history);
+        $initiationHeaders = ['X-Registration-Id' => $owner['registration_id'], 'X-Registration-Token' => $owner['registration_token']];
+        $initiationBody = ['nationalId' => '1234567890', 'service' => 'TEST_ONLY', 'user_id' => $owner['user_id']];
+        $attempt = $this->postJson('/api/nafath/request', $initiationBody, $initiationHeaders)->assertOk();
+        $body = ['nationalId' => '1234567890', 'transId' => 'tx', 'random' => '0042'];
+        $headers = ['X-Nafath-Verification-Token' => $attempt->headers->get('X-Nafath-Verification-Token')];
+        $this->postJson('/api/nafath/request/status', $body, $headers)->assertOk()
+            ->assertExactJson(['status' => 'WAITING', 'identity_verified' => false]);
+        $this->assertFalse((bool) Verification::firstOrFail()->user->is_active);
+
+        $callback = $this->payload($this->token());
+        $this->postJson('/api/nafath/callback', $callback)->assertOk();
+        $this->postJson('/api/nafath/callback', $callback)->assertOk();
+        for ($i = 0; $i < 2; $i++) {
+            $this->postJson('/api/nafath/request/status', $body, $headers)->assertOk()
+                ->assertExactJson(['status' => 'COMPLETED', 'identity_verified' => true]);
+        }
+        $this->postJson('/api/nafath/request', $initiationBody, $initiationHeaders)->assertStatus(404);
+        $this->assertTrue((bool) DB::table('users')->where('id', $owner['user_id'])->value('is_active'));
+        $this->assertFalse((bool) DB::table('users')->where('id', $sibling['user_id'])->value('is_active'));
+        $this->assertCount(3, $history);
+    }
+
     /** @dataProvider invalidClaims */
     public function test_invalid_signed_evidence_never_activates(array $changes, array $remove = []): void
     {

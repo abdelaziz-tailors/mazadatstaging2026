@@ -46,6 +46,7 @@ class TelescopeServiceProvider extends TelescopeApplicationServiceProvider
     {
         Telescope::hideRequestParameters(['challenge_id', 'otp', 'password', 'password_confirmation',
             'national_id', 'nationalId', 'verification_token', 'registration_token', 'token']);
+        Telescope::hideRequestHeaders(['x-registration-id', 'x-registration-token', 'x-nafath-verification-token']);
         if ($this->app->environment('local')) {
             return;
         }

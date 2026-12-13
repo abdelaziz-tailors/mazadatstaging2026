@@ -1,6 +1,6 @@
 # Nafath registration and callback integration
 
-The accepted registration flow is preserved: it creates the exact pending User, returns the existing hashed continuation capability, sends no Mazadat registration OTP and issues no Passport token. Registration and password-reset controllers were not changed by this implementation.
+`POST /api/user/register` creates the exact pending user, sends no Mazadat registration OTP, and issues no Passport token. The continuation secret is returned to the client and stored as a SHA-256 hash on the pending user.
 
 ## Provider lifecycle
 
@@ -13,11 +13,31 @@ Callback processing is synchronous and bounded: JWK network retrieval occurs bef
 
 The unsigned requestId only locates the transaction. Both outer transId and signed transId must equal its stored provider ID. Under row locks the callback checks registration purpose, unexpired transaction, pending User, captured account type and exact identity equality. It activates only that User, marks completion and consumption, clears the registration capability and releases the active identity reservation atomically. No callback issues a Passport token.
 
-## Flutter and authentication
+## Legacy Flutter contract
 
-Existing initiation and status fields are unchanged. Authorized polling now returns `status: COMPLETED, identity_verified: true` after callback consumption. Flutter must use the existing password login endpoint with the selected user_type to receive its normal Passport response. The callback cannot deliver tokens to Flutter; no new token delivery protocol was added. End-to-end navigation/login compatibility requires client verification because no Flutter source was supplied. All pending-account token guards remain intact. Independent sibling accounts and tokens remain separate.
+1. Register at `POST /api/user/register` using the existing fields, `x-api-key`, and `Accept-Language: ar` or `en`. Read numeric `data.user_id`, `data.registration_id`, and `data.registration_token`. The existing `status`, `next_step`, and `expires_at` describe the 30-minute continuation. Store the values together per attempt.
+2. Call `POST /api/nafath/request` with `nationalId`, `service`, and `user_id` in JSON. Send `X-Registration-Id` and `X-Registration-Token` from registration. `user_id` accepts a positive integer or its canonical decimal string. `service` must exactly match the server-approved value. For Nafath initiation, the first supported `Accept-Language` preference selects Arabic or English, including regional variants. With an omitted or empty header, the supported application locale applies, falling back to Arabic. An unsupported nonempty language list returns 422.
+3. Read `request_id`, `transId`, and `random` from the top-level JSON. Read `X-Nafath-Verification-Token` from the response headers. Keep identity and transaction strings verbatim, including leading zeros in `random`. Display the challenge and let the user approve it in Nafath. In Flutter, use case-insensitive header lookup or the lowercase header name if the HTTP client normalizes header names. Native Flutter can read it directly. Cross-origin browser clients would require CORS exposure for that header.
+4. Poll `POST /api/nafath/request/status` with `nationalId`, `transId`, and `random` in JSON and `X-Nafath-Verification-Token` in the headers. Read top-level `status` and `identity_verified`. `WAITING` includes provider completion while the signed callback is pending. Proceed only on `COMPLETED` and `identity_verified: true`. `REJECTED` and `EXPIRED` end the attempt. Missing or malformed required fields or headers return HTTP 422. Invalid ownership or a mismatched tuple returns the same generic HTTP 404. An expired valid registration continuation returns HTTP 410. Treat HTTP 409 on initiation as an unavailable attempt and HTTP 429 as a backoff signal.
+5. Log in at `POST /api/user/login` with the existing `x-api-key`, phone or email, password, and the exact `user_type` selected at registration. Read the normal Passport token from `data.token`. Discard the Nafath capabilities after completion or abandonment.
 
-Identity claim mapping supports the documented NIN `nin` for IDs beginning 1 and Iqama `iqamaNumber` for IDs beginning 2. Values must be strings and compare exactly, preserving zeros; the existing configured national-ID pattern remains required. Visa/border formats and leading-zero types are deliberately rejected until official mappings and supported format rules are supplied. No new Flutter fields are required.
+Import `docs/postman/Mazadat-Nafath-Registration.postman_collection.json` for the four mobile requests and response examples. Supply the base URL, approved service and authorized test data through local-only values. The scripts capture response values locally while each request is run manually. Avoid exporting populated variables or recording secrets in client diagnostics.
+
+Laravel marks capability-bearing responses `private, no-store`. Telescope excludes all entry types on the affected routes and hides the capability headers. Laravel Debugbar excludes these routes even when enabled. Omit these headers and sensitive bodies from ingress, APM, client analytics, and HTTP diagnostics.
+
+### Polling cadence
+
+Allow about **8–10 seconds between polls**, with jitter where practical. The unnamed Laravel `throttle:10,1` middleware shares a domain/IP key across both mobile route groups, so initiation and polling from multiple devices behind one NAT can consume the same budget. A five-second cadence can exceed that budget even for one device. Honor `Retry-After` on 429 when present, back off with jitter when absent, and stop after a terminal result or expiry. The separate five-second minimum between outbound polls applies per verification. The API group also applies its general 60-per-minute throttle.
+
+## Versioned contract
+
+`POST /api/v1/nafath/registration/initiate` accepts `national_id`, `locale`, `registration_id`, and `registration_token`. Send those fields explicitly. The response envelope still contains `data.verification_id`, `data.verification_token`, `data.status`, `data.random`, and `data.expires_at`. `POST /api/v1/nafath/registration/status` accepts `verification_id` and `verification_token` and returns `data.status` and `data.identity_verified` in the same envelope. It exposes `INDETERMINATE` while awaiting signed completion. Legacy fields remain prohibited on the versioned routes. Both contracts use the same verification state and signed callback at `POST /api/nafath/callback`.
+
+## Sibling accounts
+
+Eligible siblings have distinct account IDs, account types, and capabilities within a shared credential group. Callback activation is scoped to one account and the identity reservation prevents concurrent verification attempts for the same identity. The registration form still validates a supplied `national_id` globally. For sibling onboarding, omit the optional field at registration and submit it during Nafath initiation. Supporting a prefilled ID at sibling registration requires an agreed reuse policy and transactional enforcement.
+
+Identity claim mapping supports the documented NIN `nin` for IDs beginning 1 and Iqama `iqamaNumber` for IDs beginning 2. Values must be strings and compare exactly, preserving zeros. The configured national-ID pattern remains required. Visa/border formats and leading-zero types remain unsupported pending provider-confirmed mappings.
 
 ## Configuration and external release gates
 
@@ -51,7 +71,7 @@ No historical migrations were edited or persistent migrations executed. No persi
 Status: Blocked by External Prerequisites. Backend implementation can be exercised with mocked provider data. Sandbox/production acceptance requires the original guide, exact registration values, approved service/format/timeouts, authorized migration rollout, isolated MySQL concurrency validation and Saudi ingress confirmation. No real provider request, deployment, commit or push was performed.
 
 
-## Executed validation and implementation inventory
+## Historical callback implementation validation and inventory
 
 Actual installed versions verified from vendor/composer/installed.json: Laravel 8.83.29, Passport 10.4.2, Firebase PHP-JWT 6.11.1, Guzzle 7.10.0; CLI PHP 8.2.12.
 
