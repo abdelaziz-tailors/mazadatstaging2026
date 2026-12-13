@@ -19,6 +19,17 @@ class TelescopeServiceProvider extends TelescopeApplicationServiceProvider
         $this->hideSensitiveRequestDetails();
 
         Telescope::filter(function (IncomingEntry $entry) {
+            // Replay request URLs and responses contain signed playback links.
+            if (request()->is('api/live/replay/*')) {
+                return false;
+            }
+            // Agora recording requests carry Basic auth, storage credentials and RTC tokens.
+            if ($entry->type === 'client_request' && preg_match(
+                '#\Ahttps://api\.agora\.io/(?:v1/apps/[^/]+/cloud_recording/|dev/v1/channel/user/)#',
+                $entry->content['uri'] ?? ''
+            )) {
+                return false;
+            }
             // Suppress all entry types for identity verification, including query bindings and responses.
             if (request()->is('api/nafath/*', 'api/v1/nafath/*', 'api/user/register', 'api/user/social-register', 'api/user/social-login')) {
                 return false;

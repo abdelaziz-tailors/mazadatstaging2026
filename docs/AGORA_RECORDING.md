@@ -1,152 +1,190 @@
 # Auction cloud recording and 48-hour replay
 
-Implemented on `feature/agora-cloud-recording`, based on local `main`. No deployment,
-application database migrations, real Agora requests or S3 operations were performed.
+## Lifecycle
 
-## Existing implementation inspected and reused
+The every-minute `recordings:reconcile` command discovers active live auctions with
+an Agora channel and dispatches recording jobs in batches of 100. Notifications,
+auction status, payments and RTC broadcasting use their existing paths.
+Recording errors are retried independently of the auction.
 
-- `app/Models/LiveVideo.php`: auction ownership, status and completion timestamp.
-- `app/Http/Controllers/api/Live/LiveVideoController.php`: auction creation, manual
-  start/end, RTC initialization and token endpoints. Start/end now enforce ownership;
-  repeated end preserves the completion timestamp and ended auctions cannot restart.
-- `app/Console/Commands/CheckLiveVideoStatus.php`, `CheckLiveVideoEnd.php`,
-  `CheckRecordedVideoStart.php`: scheduled lifecycle transitions, including the
-  separate photo/prerecorded auction paths; no recording logic duplicated there.
-- `app/Services/AgoraService.php` and the existing RTC token builder: REST recording
-  methods extend this service without altering existing token generation.
-- `AuctionItemTransferService`, dashboard auction controller, live item controller,
-  resources, routes, migrations, authentication middleware, service provider,
-  queue jobs/configuration, scheduler, filesystems and existing service/API tests.
-- Existing `local` (private) and `s3` disks, queue dispatch, cache atomic locks, API
-  authentication and scheduler infrastructure are reused. No Firebase, bid,
-  settlement or payment behavior is changed.
+Each auction has a unique recording row. An Agora broadcaster must be present
+before discovery and again before Start. Acquire and Start are separate passes.
+Acquire resources are refreshed after four minutes, leaving margin before Agora's
+five-minute Start deadline. The worker checks the persisted auction and channel
+while claiming Start and immediately before sending it. The claim is committed
+before the network call. An auction can still end after the final check while
+Start is in flight. A returned SID is saved and the next reconciliation stops it.
 
-## Behavior and files
+| State | Reconciliation |
+| --- | --- |
+| `pending`, `acquired` | Acquire a resource or claim Start while eligible. Ended auctions skip Start. |
+| `starting` | In-flight Start. An abandoned claim is flagged after three minutes. |
+| `start_unknown` | Preserve the resource, channel and UID for operator investigation. |
+| `recording` | Query while active. Persist completion and prioritize the first Stop after auction end. |
+| `stopping` | Retry Stop against the same SID and resource, with a durable in-flight lease and exponential backoff capped at one hour. |
+| `processing` | Check the provider-confirmed upload manifest against private storage. |
+| `ready` | List available MP4s for the organizer before expiry. |
+| `deleted` | Retain the audit row and verify the prefix periodically for late arrivals. |
 
-The new migration/model persist one recording per auction, immutable driver,
-project/bucket identity, resource ID, sid, storage prefix, state, retry/backoff and
-completion/expiry timestamps. A reconciliation command dispatches a small queue
-job every minute. Started `type=live` auctions with channels are discovered;
-existing recording rows are reconciled, including deleted auctions and eligible
-media deletion tombstones. This also recovers missed queue work and lifecycle updates
-made outside the API. Acquire and start use separate passes, so startup can take
-up to two scheduler intervals plus queue latency. Only one recording session per
-auction is supported; automatic recorder restarts are deliberately excluded.
+A missing Query worker can indicate failover. Query backoff has no effect on the
+first Stop. An ambiguous or incomplete Stop keeps replay unavailable. When
+Agora confirms upload, all listed playable MP4 segments must be present and
+non-empty before replay is ready. This verifies the expected object set.
+Composite Stop can report `backuped` when some TS files are in Agora fallback
+storage. Its final MP4 manifest still has to match private storage in full.
+Controlled acceptance must also check actual playback. Historical ready rows
+without a manifest can use matching SID/channel media in their own prefix.
+HLS artifacts stay private and are included in cleanup.
 
-`AuctionRecordingService` owns state transitions and retry/backoff; `AgoraService`
-owns acquire/start/query/stop and channel readiness REST requests. A broadcaster
-must be present before acquire and start. Channel presence is a readiness signal,
-not proof that media packets are arriving. Query checks recorder availability;
-a missing worker requires a verified MP4 before transitioning to storage processing.
-Stop retries failures and partial uploads. MP4 objects must exist before replay becomes ready. HLS files
-are retained for cleanup but are not exposed through playback.
+Agora documents the [Start deadline](https://docs.agora.io/en/api-reference/api-ref/cloud-recording/start),
+[Stop status and upload manifest](https://docs.agora.io/en/api-reference/api-ref/cloud-recording/stop),
+[response codes](https://docs.agora.io/en/api-reference/api-ref/cloud-recording/status-codes),
+and [failover notifications](https://docs.agora.io/en/realtime-media/cloud-recording/build/handle-events/receive-notifications).
 
-The replay controller adds authenticated `GET /api/live/replay/{id}`. The first
-request returns a list of signed application URLs for MP4 objects. Requests to
-those URLs still require the same API authentication and headers. Each request
-rechecks organizer ownership, ended status, signature and expiry. For S3 it
-redirects to a private presigned URL. URL lifetimes are capped at five minutes
-and the 48-hour deadline. The access policy intentionally allows only the
-auction organizer; buyers and other organizers receive 403. No client recording
-integration or public media URL is added. Already issued S3 URLs remain valid
-until their short expiry; downloaded media cannot be revoked.
+The recording REST client verifies TLS, refuses redirects, and uses a
+three-second connection timeout. The total deadline is 10 seconds for readiness,
+Acquire, Start and Query and 25 seconds for synchronous Stop. Reconciliation
+backs off retryable operations between jobs. A Start with an ambiguous outcome
+keeps its original claim for operator recovery.
 
-Expiry is fixed at the first observed completion timestamp plus 48 hours.
-Cleanup deletes only a validated UUID recording prefix and verifies it is empty.
-Stop and deletion failures have separate backoffs (up to one hour each).
-Access expires immediately even if physical deletion is delayed. S3 tombstones
-are swept for 72 hours after expiry when `AGORA_RECORDING_S3_LIFECYCLE_CLEANUP=true`.
-Enable that setting only after an S3 lifecycle expiration rule covers later uploads
-under `recordings/agora/` in the recording bucket. The audit rows are retained.
-A deleted auction uses discovery time as
-its completion time because its original timestamp is no longer available.
+## Configuration and operations
 
-Added files: recording config, migration/model, reconciliation service/job/command,
-replay controller, focused tests and this guide. Modified files: AgoraService,
-Console Kernel, existing start/end methods, API routes and `.env.example`.
+Use `.env.example` and supply values through deployment secrets. The recording
+flags default to off and the configured driver defaults to mock.
 
-## Safe mock activation and verification
+| Variable | Purpose |
+| --- | --- |
+| `AGORA_RECORDING_ENABLED=false` | Master switch for reconciliation, recording provider calls and replay. |
+| `AGORA_RECORDING_DRIVER=mock` | Mock uses private local storage and never calls Agora or creates synthetic playable media. Use `agora` for provider recording. |
+| `AGORA_RECORDING_LIVE_ENABLED=false` | Enables live provider operations and access to configured live recording storage. Keep enabled during a live drain. |
+| `AGORA_RECORDING_DRAIN_ONLY=false` | Set true to pause discovery, Acquire and Start, including previously queued jobs. Query, Stop, upload checks, replay and expiration continue. |
+| `AGORA_RECORDING_QUEUE=recordings` | Queue listened to by the recording worker. |
+| `AGORA_RECORDING_UID=4294967294` | Numeric RTC UID reserved for recording. Confirm it does not collide with any existing participant. |
+| `AGORA_RECORDING_STORAGE_REGION` | Agora's numeric AWS region code for the recording bucket. |
+| `AGORA_RECORDING_S3_LIFECYCLE_CLEANUP=false` | Enable only after provisioning bucket lifecycle coverage. It limits repeat sweeps of successfully verified S3 tombstones to 72 hours past playback expiry. |
 
-Default settings: `AGORA_RECORDING_ENABLED=false`, `AGORA_RECORDING_DRIVER=mock`,
-`AGORA_RECORDING_LIVE_ENABLED=false`. Mock sessions use the private local disk
-and never call Agora, generate recording tokens or access S3, even if the live
-switch is true. They do not fabricate playable video. An isolated test fixture
-MP4 can be placed under the mock session prefix to exercise replay.
+Supply `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` from the RTC project and
+`AGORA_CUSTOMER_ID` and `AGORA_CUSTOMER_SECRET` from Agora REST credentials.
+Enable Cloud Recording and confirm billing for that project. Confirm the channel
+uses live broadcast profile and numeric UIDs. The existing RTC token lifetime is
+24 hours. Supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_DEFAULT_REGION` and `AWS_BUCKET` for the real recording bucket. Leave
+custom S3 endpoints unset for Agora recordings. Set `APP_URL` to the external
+HTTPS origin for signed URLs and keep the deployment's `APP_KEY` stable.
 
-In an approved nonproduction environment, apply the recording migrations, enable
-recording with the mock driver, run the existing scheduler and a queue worker
-listening to `recordings` (or `AGORA_RECORDING_QUEUE`). Start/end an owned live
-auction and verify state transitions, ownership denial and expired cleanup.
-Leave both live settings off until billing and private storage are ready.
+Use the standard AWS S3 endpoint with a private bucket and Block Public Access.
+Install from the lock file in the release build. Laravel 8.83.29 uses Flysystem
+1.1.10 and the Flysystem S3 adapter 1.0.30. The locked AWS SDK is 3.384.8.
+The AWS credentials configured here serve both the application and the Agora
+uploader. Scope `s3:ListBucket` to `recordings/agora/` and grant `s3:GetObject`,
+`s3:DeleteObject` and `s3:PutObject` on objects under that prefix. Confirm any
+required encryption and multipart permissions with the bucket's policies. Use an
+unversioned recording bucket or explicitly expire noncurrent versions and delete
+markers. Include lifecycle handling for incomplete multipart uploads and late
+uploads. Application cleanup verifies that current objects are gone.
 
-Focused suite: `php vendor/bin/phpunit tests/Feature/Services/AuctionRecordingTest.php`.
-Tests explicitly select SQLite `:memory:`, create only minimal isolated tables,
-fake storage and HTTP, and never use the configured application database.
-Coverage includes mock lifecycle, idempotency, lock contention, stop retry/backoff,
-ambiguous start recovery, authorization, expiry, late uploads, path validation,
-live gates and REST payloads. Run this and relevant existing API/service tests
-under a compatible dependency installation before release.
+Run the existing scheduler every minute and supervise a worker on the recording
+queue. The job timeout is 60 seconds. Queue visibility / `retry_after` must exceed
+that timeout (the Laravel queue config uses 90 seconds). Use a shared atomic cache
+such as Redis for scheduler overlap and worker locks. The worker lock lasts 180
+seconds and database claims protect Start and Stop if that lock is lost.
 
-Local validation: PHP lint passed for all changed PHP files and `git diff --check`
-passed. PHPUnit was attempted but could not start: installed Composer dependencies
-require PHP >=8.4 and the available CLI is PHP 8.2.12. No tests are claimed passed.
+For drain or resume, update deployment settings, rebuild Laravel's configuration
+cache and restart all long-running workers and scheduler processes. Old workers
+retain their loaded configuration. Allow in-flight requests to conclude and verify
+the deployment has converged before relying on drain. On resume, expired Acquire
+resources are replaced for still-eligible auctions. Ended auctions cannot Start.
 
-## Live prerequisites (not activated)
+The master switch is an emergency local shutdown. It also stops recovery,
+expiry sweeps and replay. If it is disabled while Agora has active sessions,
+use Agora operations to confirm and terminate them and arrange storage cleanup
+before removing configuration. For a normal rollback, drain first, verify sessions
+and cleanup obligations, and keep the recording tables and worker available until
+obligations are resolved. Apply schema changes before starting the new worker.
+The nullable playback manifest migration preserves existing recording rows.
 
-1. Enable Agora Cloud Recording/billing for the existing project. Supply
-   `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, `AGORA_CUSTOMER_ID`,
-   `AGORA_CUSTOMER_SECRET`; never put values in source control.
-2. Reserve a numeric `AGORA_RECORDING_UID` unused by broadcasters/viewers.
-   Confirm the existing RTC channel uses live-broadcast profile (`channelType=1`)
-   and numeric UIDs. Tokens currently follow the existing 24-hour TTL; auctions
-   longer than that require a separately reviewed token renewal strategy.
-3. Configure the existing AWS S3 environment variables and install a Laravel 8
-   compatible `league/flysystem-aws-s3-v3:^1.0` adapter if absent. The current lock
-   does not list it as an installed package. Review that dependency update in the
-   target runtime; dependencies were not changed here.
-4. Use a private, dedicated bucket or recording prefix; enforce S3 Block Public
-   Access and least-privilege Put/Get/List/Delete access. The app and Agora must
-   target the same bucket. Set `AGORA_RECORDING_STORAGE_REGION` to Agora's numeric
-   S3 region code, not the AWS region string. Bucket versioning must be disabled
-   for this prefix/bucket or a separately managed noncurrent-version deletion
-   policy is required: ordinary S3 deletion does not purge historical versions.
-5. Use a shared atomic cache (Redis recommended) across scheduler and workers.
-   Do not use per-process array caches or per-host file caches in multi-host
-   deployments. Run a supervised worker with timeout 60 and retry_after >180,
-   plus the existing every-minute scheduler. Monitor `failures`, `last_error`,
-   `start_unknown`, `stopping`, processing delays and queue lag. Never log raw
-   Agora request/response payloads or signed URLs.
-6. After staging validation and explicit operational approval, set enabled=true,
-   driver=agora and live_enabled=true, rebuild config cache and restart workers.
-   Changing the driver never converts existing mock sessions into live sessions.
-   Changing project/bucket config blocks affected existing sessions rather than
-   sending operations to the wrong project/storage.
+## Recovery and monitoring
 
-The REST shapes follow Agora's [official recording quickstart](https://github.com/AgoraIO/docs-portal/blob/main/content/docs/en/realtime-media/cloud-recording/rest-quickstart.mdx).
+Monitor queue lag, failed jobs, `start_unknown`, repeated `stopping`,
+`recording_playback_manifest_unusable`, processing delays and deletion failures.
+Use internal auction IDs and sanitized diagnostic codes. Telescope excludes
+recording client requests and replay traffic. Redact replay query strings and
+redirect locations in proxy or APM logs, and keep provider payloads out of logs.
 
-## Recovery, deployment and rollback
+For `start_unknown`, use Agora operations/support to locate the original task
+with its stored project, resource ID, channel and UID. Confirm the identity
+before restoring a genuine SID through an approved database change or stopping
+the remote task through provider operations. Keep ambiguous rows fenced from
+Start. An arbitrary SID or an automatic state reset could create a second
+billable session. Agora documents [recovery after an application crash](https://docs.agora.io/en/api-reference/faq/integration/abnormal_exit).
 
-Deploy only through the normal reviewed release process. Back up the database,
-apply the recording migrations, refresh
-configuration and restart supervised workers. Keep mock settings for the initial
-release. No merge, push or deployment was performed by this task.
+For repeated Stop failures, identify the exact provider session and verify its
+remote status. Leave retries enabled while Stop is required. An absent worker or
+visible object alone cannot certify a completed upload. If the Stop response was
+lost and later Stop calls cannot return a manifest, obtain authoritative upload
+completion and the matching final manifest from Agora operations/support. A
+trusted operator can place that evidence in `upload-completion.json` directly
+under the session's private recording prefix. Use a JSON object with the
+recording's `sid` and a `serverResponse` containing `uploadingStatus: "uploaded"`
+and the complete Agora `fileList` array. Keep write access to the recovery
+object restricted to trusted principals. The next due reconciliation can use
+the evidence after an inconclusive Stop. Replay becomes available once every
+listed MP4 exists and has positive size. Reconciliation keeps cleanup
+independent of Stop retry state.
 
-If a start response is lost, the persisted `starting` state becomes
-`start_unknown`. No automatic start retry is made: Agora has no application
-idempotency key here. Find the matching task via Agora operations/support using
-the persisted resource ID/channel/UID. Once the correct sid is verified, an
-operator can persist it and set status=recording to resume query/stop recovery.
-Never reset an ambiguous session to pending until the original task is proven
-absent/stopped. A stopped task returning 404 can recover through storage inventory;
-partial uploads remain unavailable until Agora confirms upload or worker absence
-is accompanied by a verified MP4.
+Query and Stop use the original Agora project and session identifiers even if
+S3 upload credentials are being repaired. Storage checks continue to require
+the original bucket and recording prefix.
 
-Rollback with active live sessions: first stop new live auction starts
-operationally; let reconciliation stop every active recorder, verify stop and
-retain the cleanup worker until media expiry/deletion. Disabling recording is a
-kill switch for all work, including stop/cleanup; it does not stop remote Agora
-tasks. If an emergency rollback disables it, stop remote tasks through Agora
-operations and arrange private media cleanup separately. Then disable the
-feature, refresh config/restart workers and roll back code. Retain the recording
-table until all media is removed; dropping it early loses cleanup references.
-Do not run a broad migration rollback on this repository.
+## Replay and retention
+
+`GET /api/live/replay/{id}` returns the existing `urls` and `expires_at` payload for
+the authenticated organizer of a completed auction. Unavailable or expired media
+returns 410. Storage communication failures return 503. MP4 URLs use provider
+timestamps where available and deterministic segment order otherwise. Replay
+responses and redirects use private, no-store caching.
+
+Flutter must send the existing `Authorization: Bearer` and `x-api-key` headers
+on each application playback URL, preserve the signed query verbatim, then follow the HTTPS 302 to
+S3 for a live recording. The S3 request uses the presigned query for authorization.
+Keep the application's bearer token on the application origin. Preserve Range
+requests for seeking and renew URLs through the organizer API as needed while
+replay remains available. A redeemed URL cannot extend the original five-minute
+application deadline or the 48-hour replay deadline.
+
+Retention starts at the persisted auction completion time and is fixed for 48
+hours. For deleted auctions without a recorded completion timestamp, cleanup
+uses the first reconciliation that observes deletion. Playback expires
+immediately. The worker removes media under the validated recording prefix
+and verifies deletion. Failed sweeps back off independently of provider
+operations. Successful tombstone sweeps repeat hourly to catch late objects.
+
+## Isolated verification and controlled live acceptance
+
+For local verification, point `APP_CONFIG_CACHE` at a nonexistent isolated path
+and verify the bootstrapped connection is SQLite `:memory:` with no persistent
+database URL. Use array cache/session, a synchronous queue, fake disks and fake
+HTTP. Run `php vendor/bin/phpunit --do-not-cache-result tests/Feature/Services/AuctionRecordingTest.php`
+and the relevant lifecycle regression suites. A mock auction needs an explicit
+test MP4 fixture to exercise replay.
+
+1. Verify the locked dependencies and run `composer audit --locked` in the staging
+   runtime before enabling Agora. Review existing security advisories with the
+   deployment owner. Back up the staging
+   database, apply additive schema changes, and verify mock end-to-end behavior.
+2. Confirm the dedicated private bucket, permissions, Agora project/billing,
+   UID, numeric region code and supervised queue. Limit the test to one owned
+   auction and a short broadcast with non-sensitive test content.
+3. Set the staging live flags after approval, rebuild configuration and restart
+   workers. Start the auction and verify one resource/SID and one active
+   recorder. Confirm billing records and the expected private recording prefix.
+   Then enable drain, restart processes and verify the session still reconciles.
+4. End the auction. Verify Stop, completion time, the final MP4 manifest, and
+   private uploads. Exercise Flutter playback, seek/Range behavior, denied
+   cross-organizer access, signed TTL and unauthenticated requests.
+5. If the recorder persists unexpectedly, use the verified session IDs in
+   Agora operations to Stop it and confirm billing ends. Capture sanitized
+   diagnostics and keep drain enabled during investigation.
+6. Confirm replay expires at the original 48-hour deadline and verify the
+   staging prefix is empty after the application sweep. Keep the bucket
+   lifecycle rules in effect for delayed objects and versions.
